@@ -4,8 +4,6 @@
 
 **把银行通知、小票和账单文件整理成一本可信的账本，越用越准，越用越少需要你操心。**
 
-<a href="https://rhinoqvq.github.io/GuiLiu/"><img src="docs/site-preview.png" alt="归流产品介绍页，点击打开" width="720"></a>
-
 [打开产品介绍页 →](https://rhinoqvq.github.io/GuiLiu/)
 
 归流是一个在你自己电脑上运行的 AI 记账与财务分析工具。名字来自贯穿整个项目的回环：你的每一次确认和修正都会流回系统，变成下次可以直接复用的规则和记忆。
