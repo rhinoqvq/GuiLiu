@@ -32,6 +32,12 @@ _gmail_lock = threading.RLock()
 ID_PATTERN = re.compile(r"n163_([0-9a-f]{24})_(inbox|f[0-9a-f]{8})_(\d+)_(\d+)")
 GMAIL_ID_PATTERN = re.compile(r"gimap_([0-9a-f]{24})_(\d+)_(\d+)")
 MAX_MAIL_BYTES = 50 * 1024 * 1024
+# One refusal of the saved credential can be temporary (too many logins, a short lockout), so Gmail counts as
+# revoked only when Google keeps refusing: this many times, over at least this long, with no success in between.
+GMAIL_REVOKE_AFTER_REJECTIONS = 3
+GMAIL_REVOKE_AFTER_SECONDS = 900
+# Until then Gmail is asked again only this often, so a throttled login is not made worse.
+GMAIL_REJECTED_RETRY = 300
 # A grant Google revoked stays revoked, so while it is on record Gmail is asked again only this often.
 GMAIL_REVOKED_RECHECK = 1800
 
@@ -98,9 +104,10 @@ def is_revoked_grant(error):
             or (isinstance(error, MailAccessError) and str(error) == GmailImap.ERRORS["login"]))
 
 
-def gmail_revoked(credential=None):
-    """The record of Google refusing the saved Gmail credential ({"since", "checked"}), or None while it works.
-    Reconnecting saves a new grant or app password, which the record no longer matches."""
+def _gmail_refusals(credential=None):
+    """Google's refusals of the saved Gmail credential since it last worked ({"first", "rejections", "checked"},
+    plus "since" once they count as revoked), or None while it works. Reconnecting saves a new grant or app
+    password, which the record no longer matches."""
     fingerprint = _fingerprint(credential or gmail_credential())
     try:
         record = json.loads(_revoked_path().read_text(encoding="utf-8"))
@@ -109,15 +116,32 @@ def gmail_revoked(credential=None):
     return record if fingerprint and isinstance(record, dict) and record.get("token") == fingerprint else None
 
 
-def note_gmail_revoked(credential):
+def gmail_revoked(credential=None):
+    """The record of Google refusing the saved Gmail credential for good ({"since", "checked", ...}), or None while
+    it works or has only been refused for a short while."""
+    record = _gmail_refusals(credential)
+    return record if record and "since" in record else None
+
+
+def note_gmail_rejected(credential):
+    """Google refused the saved credential once more; it counts as revoked once the refusals keep coming."""
     fingerprint = _fingerprint(credential)
     if not fingerprint:
         return
-    record = gmail_revoked(credential)
-    if record is None:
-        log.warning("Gmail refused the saved %s credential; reconnect Gmail in Settings", credential[0])
-        record = {"token": fingerprint, "since": time.time()}
-    record["checked"] = time.time()
+    now = time.time()
+    record = _gmail_refusals(credential) or {"token": fingerprint}
+    record.setdefault("first", record.get("since", now))
+    record["rejections"] = int(record.get("rejections", 0)) + 1
+    record["checked"] = now
+    if "since" not in record:
+        if (record["rejections"] >= GMAIL_REVOKE_AFTER_REJECTIONS
+                and now - record["first"] >= GMAIL_REVOKE_AFTER_SECONDS):
+            record["since"] = record["first"]
+            log.warning("Gmail kept refusing the saved %s credential (%d times in %d minutes); reconnect Gmail in "
+                        "Settings", credential[0], record["rejections"], (now - record["first"]) // 60)
+        else:
+            log.warning("Gmail refused the saved %s credential (%d); asking again in %d minutes before calling it "
+                        "revoked", credential[0], record["rejections"], GMAIL_REJECTED_RETRY // 60)
     path = _revoked_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_json(path, record)
@@ -257,13 +281,16 @@ class ImapMail:
     def connect(self):
         if self.connection is not None:
             return self.connection
-        connection = None
+        connection, stage, code = None, "socket", None
         try:
             connection = imaplib.IMAP4_SSL(self.HOST, 993, ssl_context=ssl.create_default_context(), timeout=20)
+            stage = "login"
             try:
                 connection.login(self.account["email"], self.account[self.SECRET])
             except imaplib.IMAP4.error as error:
+                code = imap_code(error)
                 raise MailAccessError(self._login_error(error)) from None
+            stage = "select"
             if self._open(connection) != "OK":
                 raise MailAccessError(self.ERRORS["mailbox"])
             values = connection.response("UIDVALIDITY")[1]
@@ -281,6 +308,10 @@ class ImapMail:
                     connection.logout()
                 except Exception:
                     pass
+            # The user-facing message stays fixed; the log keeps the cause for diagnosis (stage, error type, the
+            # server's bracketed status code such as UNAVAILABLE or AUTHENTICATIONFAILED, the socket errno).
+            log.warning("IMAP connect failed: mailbox=%s stage=%s error=%s code=%s errno=%s", type(self).__name__,
+                        stage, type(error).__name__, code or imap_code(error), getattr(error, "errno", None))
             if isinstance(error, MailAccessError):
                 raise
             raise MailAccessError(self.ERRORS["connect"]) from None
@@ -448,13 +479,14 @@ class ImapMail:
             terms += ["after:" + (date - timedelta(days=days_before)).strftime("%Y-%m-%d"),
                       "before:" + (date + timedelta(days=days_after + 1)).strftime("%Y-%m-%d")]
         words = helper._normalize_keywords(keywords)
+        target_amount = helper._normalize_amount(price)
         result = []
         for msgid in self._ids(" ".join(terms))[:50]:
             mail = self.get_mail_data(msgid)
             body = mail["body_text"] or mail["body_html"]
             haystack = "\n".join([mail["subject"], mail["from"], body])
             hits = sum(word.casefold() in haystack.casefold() for word in words)
-            amount = helper._text_has_amount(haystack, float(price)) if price is not None else False
+            amount = helper._text_has_amount(haystack, target_amount)
             if words and not hits and not amount:
                 continue
             result.append({"msg_id": msgid, "subject": mail["subject"], "from": mail["from"],
@@ -819,13 +851,71 @@ class GmailImap(ImapMail):
         return self._ids(("in:inbox " + self.query).strip() if label_ids else self.query, stop_event=stop_event)
 
 
+def imap_code(error):
+    """The bracketed status code an IMAP server put in its reply ([UNAVAILABLE], [AUTHENTICATIONFAILED], ...)."""
+    match = re.search(r"\[([A-Z][A-Z0-9-]{1,30})\]", str(error))
+    if match:
+        return match.group(1)
+    return "timeout" if isinstance(error, TimeoutError) else None
+
+
+# One login per read made Gmail throttle long runs (bank import, inbox scans) and refuse logins. Connections are now
+# kept per mailbox and credential and handed to the next read in this process; a quiet one is closed, not reused.
+POOL_IDLE_SECONDS = 240
+POOL_SIZE = 4                 # idle connections kept per mailbox; Gmail allows 15 at once per account
+_pool_lock = threading.Lock()
+_pool = {}                    # key -> [(client, released_at)]
+
+
+def _pool_key(provider, account):
+    # A changed address or secret never reuses a connection logged in with the old one.
+    secret = str(account.get("app_password") or account.get("authorization_code") or "")
+    return provider, str(account.get("email", "")).lower(), hashlib.sha256(secret.encode()).hexdigest()[:16]
+
+
+def _take_pooled(key):
+    now, stale, found = time.monotonic(), [], None
+    with _pool_lock:
+        idle = _pool.get(key, [])
+        while idle and found is None:
+            client, released = idle.pop()
+            if now - released < POOL_IDLE_SECONDS and client.connection is not None:
+                found = client
+            else:
+                stale.append(client)
+    for client in stale:
+        client.close()
+    return found
+
+
+def _give_back(key, client):
+    if client.connection is None:
+        return
+    with _pool_lock:
+        idle = _pool.setdefault(key, [])
+        if len(idle) < POOL_SIZE:
+            idle.append((client, time.monotonic()))
+            return
+    client.close()
+
+
+def close_pool():
+    """Log out every kept connection (tests, shutdown)."""
+    with _pool_lock:
+        clients = [client for idle in _pool.values() for client, _ in idle]
+        _pool.clear()
+    for client in clients:
+        client.close()
+
+
 class MailClient:
-    """Keep the existing workflow interface; scope every connection to one operation."""
+    """Keep the existing workflow interface; IMAP connections come from a per-process pool (see _client)."""
     image_lock = staticmethod(gmailM.image_lock)
 
     def __init__(self, query=""):
         self.query = query
         self.config = mail_config()
+        self.reused = False   # whether the last connection handed out came from the pool
 
     def connect_gmail(self):
         if not self.config["providers"]:
@@ -836,44 +926,53 @@ class MailClient:
         if provider not in self.config["providers"]:
             raise MailAccessError("Mailbox is not enabled")
         credential = gmail_credential(self.config) if provider == "gmail" else None
-        revoked = gmail_revoked(credential) if credential else None
-        if revoked and time.time() - revoked.get("checked", 0) < GMAIL_REVOKED_RECHECK:
-            raise MailAccessError("Gmail no longer accepts the saved credential; reconnect Gmail in Settings")
+        refusals = _gmail_refusals(credential) if credential else None
+        if refusals:
+            revoked = "since" in refusals
+            if time.time() - refusals.get("checked", 0) < (GMAIL_REVOKED_RECHECK if revoked else GMAIL_REJECTED_RETRY):
+                raise MailAccessError("Gmail no longer accepts the saved credential; reconnect Gmail in Settings" if revoked
+                                      else "Gmail refused the saved credential just now; trying again in a few minutes")
         if provider == "gmail" and credential[0] == "oauth":
             # The legacy client stores its Google service globally.
             with _gmail_lock:
                 client = gmailM(self.query)
                 client.connect_gmail()
-                with self._watch(credential, revoked):
+                with self._watch(credential, refusals):
                     yield client
             return
         if provider == "gmail":
             account = self.config.get("gmail") or {}
             if not account.get("app_password"):
                 raise MailAccessError("Gmail app password is required")
-            client = GmailImap(account, self.query)
+            factory = GmailImap
         else:
             account = self.config.get("netease163")
             if not account or not account.get("authorization_code"):
                 raise MailAccessError("163 authorization is required")
-            client = NetEaseMail(account, self.query)
+            factory = NetEaseMail
+        key = _pool_key(provider, account)
+        client = _take_pooled(key) or factory(account, self.query)
+        client.query = self.query
+        self.reused = client.connection is not None
         try:
-            with self._watch(credential, revoked):
+            with self._watch(credential, refusals):
                 yield client
-        finally:
-            client.close()
+        except BaseException:
+            client.close()   # a connection that saw an error is not handed on
+            raise
+        _give_back(key, client)
 
     @staticmethod
     @contextmanager
-    def _watch(credential, revoked):
-        """Record Gmail refusing the saved credential, and forget the record once it works again."""
+    def _watch(credential, refusals):
+        """Record Gmail refusing the saved credential, and forget the refusals once it works again."""
         try:
             yield
         except Exception as error:
             if credential and is_revoked_grant(error):
-                note_gmail_revoked(credential)
+                note_gmail_rejected(credential)
             raise
-        if revoked:
+        if refusals:
             clear_gmail_revoked()
 
     @staticmethod
@@ -888,8 +987,16 @@ class MailClient:
         return "gmail"
 
     def _read(self, method, msgid, *args, **kwargs):
-        with self._client(self.provider_for(msgid)) as client:
-            return getattr(client, method)(msgid, *args, **kwargs)
+        provider = self.provider_for(msgid)
+        for attempt in range(2):
+            self.reused = False
+            try:
+                with self._client(provider) as client:
+                    return getattr(client, method)(msgid, *args, **kwargs)
+            except (imaplib.IMAP4.abort, OSError):
+                # A kept connection the server already closed: read once more on a fresh login.
+                if attempt or not self.reused:
+                    raise
 
     def get_mail_data(self, msgid, **kwargs):
         return self._read("get_mail_data", msgid, **kwargs)

@@ -75,7 +75,7 @@ export function patchAgentView(ctx, options = {}) {
     node.innerHTML = '<header><span class="agent-message-sender">' + avatar +
       (message.role === 'user' ? (me ? '<span class="agent-message-name">' + html(me) + '</span>' : '') : '<span>' + html(agentText(language, 'assistant')) + '</span>') + '</span>' + timestamp +
       '</header>' + (message.role === 'user' ? '<p>' + html(message.content) + '</p>' : '<div class="agent-prose">' + simpleRichText(message.content) + '</div>') +
-      (message.role === 'user' && message.status && message.status !== 'completed' ? '<span class="agent-turn-state" role="status" data-turn-status="' + attr(message.status) + '">' + html(historyText(language, message.status)) + '</span>' : '') +
+      (message.role === 'user' && message.status && !['completed', 'waiting_reply'].includes(message.status) ? '<span class="agent-turn-state" role="status" data-turn-status="' + attr(message.status) + '">' + html(historyText(language, message.status)) + '</span>' : '') +
       (message.errorKey ? '<p class="agent-message-error" role="status">' + html(agentText(language, message.errorKey)) + (message.publicError ? ' ' + html(message.publicError) : '') + '</p>' : '') +
       (message.retryable ? '<button class="button compact" type="button" data-retry-message="' + attr(message.id) + '"' + (state.agentLoading ? ' disabled' : '') + '>' + html(agentText(language, isLegacy ? 'legacyRetry' : 'resume')) + '</button>' : '') +
       (message.canvas || message.legacyVisuals ? '<button class="button compact agent-history-link" type="button" data-agent-history="' + attr(message.id) + '"' + (state.agentLoading ? ' disabled' : '') + '>' + html(agentText(language, 'history')) + '</button>' : '');
@@ -110,7 +110,8 @@ export function patchAgentView(ctx, options = {}) {
   if (button) button.disabled = historySendBlocked(state);
   const questions = agentQuestions(language);
   document.querySelectorAll('[data-agent-question]').forEach((item) => {
-    item.disabled = historySendBlocked(state);
+    // While the Agent waits on its question, only typed text answers it; a preset question would be taken as the answer.
+    item.disabled = historySendBlocked(state) || Boolean(state.agentHistory?.remoteWaiting);
     const question = questions[Number(item.dataset.agentQuestion)];
     const label = item.querySelector('span');
     if (question && label && label.textContent !== question) {

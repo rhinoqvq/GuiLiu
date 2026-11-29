@@ -2,6 +2,7 @@ from collections import defaultdict
 from typing import Any
 
 from embedding_client import get_embedding_client
+from merchant_names import merchant_key
 from vector_store import (
     classification_case_memory_store,
     merchant_memory_store,
@@ -142,6 +143,13 @@ def _find_merchant(
 
     distance = best.get("distance")
     matched = distance is not None and distance <= max_distance
+    if not matched:
+        # The same merchant spelled with another order or store number sits among the nearest rows but can be
+        # farther than the threshold; its merchant key (merchant_names.py) still identifies it.
+        key = merchant_key(query_text)
+        same = next((c for c in candidates if key and merchant_key(c.get("raw_shop_name")) == key), None)
+        if same is not None:
+            return {"matched": True, "reason": "merchant key matched", "best": same, "candidates": candidates}
     return {
         "matched": matched,
         "reason": "merchant matched" if matched else "nearest merchant is not similar enough",

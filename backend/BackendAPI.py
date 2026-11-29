@@ -1097,6 +1097,11 @@ async def update_dealing_data_for_frontend(DealingNumber: int, req: DealingData_
                 params
             )
             bulk_affected_rows = cursor.rowcount
+            # Saved merchant keys follow the correction; counts toward the old answer start over.
+            DBmanage.follow_shop_name_correction(
+                conn, (original["ShopName"], original["MainCategory"], original["SubCategory"]),
+                {field: requested[field] for field in ("ShopName", "MainCategory", "SubCategory")
+                 if field in syncable_changed_fields})
         balance_sync = assets.apply_dealing_change(conn, original, assets.read_dealing(conn, DealingNumber), operation_id, req.settled_amount)
         result_data = {
             "DealingNumber": DealingNumber, "original": original, "requested": requested,

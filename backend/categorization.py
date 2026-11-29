@@ -1,4 +1,5 @@
 from database import DBmanage
+from merchant_names import merchant_key
 from runtime_settings import database_path
 
 
@@ -13,14 +14,19 @@ class category:
         shop_name = None
         main_category = None
         sub_category = None
-        if connection is None:
-            DB_for_Category.connect_db(path)
-            result = DB_for_Category.R_for_ShopName(key)
-        else:
-            # Import previews reuse the mail lookup without opening or writing the live database.
-            result = connection.execute(
-                "SELECT ShopName,MainCategory,SubCategory FROM ShopName WHERE key=?", (key,)
-            ).fetchone()
+        result = None
+        # The exact spelling first (rows saved by hand), then the merchant key promoted rows use.
+        for lookup in dict.fromkeys([key, merchant_key(key)]):
+            if connection is None:
+                DB_for_Category.connect_db(path)
+                result = DB_for_Category.R_for_ShopName(lookup)
+            else:
+                # Import previews reuse the mail lookup without opening or writing the live database.
+                result = connection.execute(
+                    "SELECT ShopName,MainCategory,SubCategory FROM ShopName WHERE key=?", (lookup,)
+                ).fetchone()
+            if result is not None:
+                break
         if result == None:
             unknow_key = key
             if record_unknown:

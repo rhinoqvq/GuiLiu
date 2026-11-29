@@ -90,6 +90,9 @@ def environment(args):
     # Tests and mirrors may point the update check elsewhere; it is still signature-checked.
     if os.environ.get('GUILIU_UPDATE_URL'):
         env['GUILIU_UPDATE_URL'] = os.environ['GUILIU_UPDATE_URL']
+    # A developer may ask this start for the Agent's full step output; otherwise its log holds no message content.
+    if os.environ.get('ABK_AGENT_DEBUG_OUTPUT'):
+        env['ABK_AGENT_DEBUG_OUTPUT'] = os.environ['ABK_AGENT_DEBUG_OUTPUT']
     if args.smoke_test:
         env.update(ABK_LOOP_ENABLED='false', ABK_ADR_ENABLED='false', ABK_ADR_MAIL_ENABLED='false',
                    ABK_AUTOMATION_ENABLED='false', ABK_FX_OFFLINE='1', GUILIU_SMOKE_TEST='1')
@@ -283,6 +286,21 @@ def install_launcher():
     return True
 
 
+# Services append to their logs on every start; a log past this size is moved aside before its service starts.
+LOG_LIMIT = 5 * 1024 * 1024
+
+
+def rotate_log(path):
+    """Keep a service log from growing without bound: past the limit it becomes '<name>.1', replacing the backup
+    kept before, and the service starts a new file."""
+    try:
+        if path.stat().st_size > LOG_LIMIT:
+            os.replace(path, path.with_name(path.name + '.1'))
+    except OSError:
+        # No log yet, or another program holds it open: the service appends to the same file as before.
+        pass
+
+
 def serve(args):
     requested = {name: getattr(args, name + '_port') for name in ('frontend', 'backend', 'agent')}
     explicit = [port for port in requested.values() if port is not None]
@@ -329,6 +347,8 @@ def serve(args):
     ]
     try:
         for name, command in commands:
+            for stream in ('out', 'err'):
+                rotate_log(RUNTIME / f'logs/{name}.{stream}.log')
             out = (RUNTIME / f'logs/{name}.out.log').open('a', encoding='utf-8')
             err = (RUNTIME / f'logs/{name}.err.log').open('a', encoding='utf-8')
             logs.extend([out, err])

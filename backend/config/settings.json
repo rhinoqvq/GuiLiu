@@ -41,7 +41,8 @@
     "interval_seconds": 7200,
     "new_mail_enabled": true,
     "output_tokens": 4096,
-    "max_react_steps": 8
+    "max_react_steps": 8,
+    "backfill_per_run": 50
   },
   "automation": {
     "enabled": true

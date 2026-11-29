@@ -3,12 +3,15 @@ import { IMPORT_EDIT_FIELDS, IMPORT_FACETS, IMPORT_SHOWN_STEP, editableImport, c
 import { importParts, importText } from './import-view.js';
 import { createImportService } from './import-service.js';
 
-export function createImportController({ state, api, source, afterCommit, openIncome, context, document: doc = document }) {
+export function createImportController({ state, api, source, afterCommit, openIncome, context, notify = () => {}, document: doc = document }) {
   const cache = new WeakMap();
   let tableStamp = '', lastEditor = null, painting = false;
   const current = () => state.importData;
   const tx = key => importText(context(),key);
-  const service = createImportService({ api, state, source, afterCommit, changed: paint });
+  // A commit's outcome also appears as the app's toast: success, or a warning when rows were not imported.
+  const announce = summary => notify(importText(context(), summary.failed ? 'importedRowsPartial' : 'importedRows', summary),
+    summary.failed ? (summary.count ? 'info' : 'error') : 'success');
+  const service = createImportService({ api, state, source, afterCommit, changed: paint, onImported: announce });
   function paint() {
     const page = doc.querySelector('[data-import-page]');
     if (!page || state.route !== 'import' || painting) return;
@@ -99,9 +102,13 @@ export function createImportController({ state, api, source, afterCommit, openIn
       if (!rows.length || s.busy || s.editor) return;
       s.choices.clear();
       for (const row of rows) selectImportRow(s, row, 'import');
-      if (await service.commit()) { s.notice = 'importedRows'; s.noticeVars = { count: rows.length }; s.unchecked.clear(); }
+      if (await service.commit()) s.unchecked.clear();
       paint();
     })();
+    if (action === 'finish') {
+      if (service.finish()) doc.querySelector('[data-import-page]')?.scrollIntoView?.({ block: 'start' });
+      return;
+    }
     if (action === 'switch-account') return void service.switchAccount(target.dataset.account);
     if (action === 'choose') return doc.querySelector('[data-import-file]').click();
     if (action === 'upload') return void service.upload();

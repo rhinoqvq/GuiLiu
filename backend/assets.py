@@ -19,6 +19,11 @@ class AssetError(ValueError):
         self.status = status
 
 
+class CreditLimitExceeded(AssetError):
+    """A credit account's debt would pass its limit. Named so that apply_dealing_change can keep a bill from an
+    automatic source instead of refusing it; every other caller sees the same 409 AssetError as before."""
+
+
 def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
@@ -114,7 +119,7 @@ class CreditAccount:
         if self.limit is None or self.limit < 0:
             raise AssetError("A credit account requires a nonnegative credit_limit")
         if balance is not None and max(-balance, 0) > self.limit:
-            raise AssetError(
+            raise CreditLimitExceeded(
                 f"Credit limit exceeded: debt {major_amount(-balance, self.currency)} "
                 f"{self.currency}, limit {major_amount(self.limit, self.currency)} {self.currency}", 409)
 
@@ -624,8 +629,10 @@ def read_dealing(conn, dealing_number):
     return rows[0] if rows else None
 
 
-def apply_dealing_change(conn, before, after, operation_id, settlement=None):
+def apply_dealing_change(conn, before, after, operation_id, settlement=None, automatic=False):
     # 新增传 before=None，删除传 after=None；修改传入前后版本，统一处理支出联动。
+    # automatic says the bill comes from bank mail, a receipt or the Agent instead of being typed in: the charge has
+    # already happened, so the credit limit leaves such a bill unlinked where a manual write fails with 409.
     dealing_number = (after or before)["DealingNumber"]
     active = _active_entry(conn, "DealingNumber", dealing_number, "expense")
     def financial_key(row, include_time=True):
@@ -673,6 +680,10 @@ def apply_dealing_change(conn, before, after, operation_id, settlement=None):
             # 允许主账单保留，返回未联动原因；调用方不能把写账单成功等同于扣款成功。
             result.update(status="unlinked", reason=str(error))
         else:
+            if automatic:
+                # The expense is tried inside a savepoint, so that one over the limit is undone as a whole: the
+                # account's balance and change rows stay as they were and only the bill itself is kept.
+                conn.execute("SAVEPOINT automatic_expense")
             # 主账单才产生负数支出流水；ADR 商品明细不会在这里重复扣款。
             change_id = _append(conn, account["AccountNumber"], -amount, "expense", effective,
                                 operation_id, dealing_number=dealing_number,
@@ -680,6 +691,14 @@ def apply_dealing_change(conn, before, after, operation_id, settlement=None):
                                         "settled_amount": major_amount(amount, code)})
             touched.append(account["AccountNumber"])
             result.update(status="linked", change_id=change_id)
+            if automatic:
+                try:
+                    _refresh(conn, [account["AccountNumber"]])
+                except CreditLimitExceeded:
+                    conn.execute("ROLLBACK TO automatic_expense")
+                    touched.pop()
+                    result = {"status": "unlinked", "dealing_number": dealing_number, "reason": "credit_limit_exceeded"}
+                conn.execute("RELEASE automatic_expense")
     _refresh(conn, touched)
     return result
 

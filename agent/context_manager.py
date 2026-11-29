@@ -17,6 +17,11 @@ START_MARKER = "<!-- abk-context:start -->\n```json\n"
 END_MARKER = "\n```\n<!-- abk-context:end -->"
 _locks = WeakValueDictionary()
 _locks_guard = threading.Lock()
+# settle_interrupted records this as the result of a tool call whose outcome nobody saw.
+INTERRUPTED_TOOL_RESULT = (
+    "Tool result unknown: the service stopped while this call was running, so it may or may not have "
+    "taken effect. It was not run again. Check the current data before repeating a write."
+)
 
 
 class ContextBusyError(RuntimeError):
@@ -296,6 +301,21 @@ class ContextManager:
         if error is not None:
             self.context["call_state"]["error"] = error
         self.save()
+
+    # Startup recovery calls this for a turn that the previous process died in; nothing is replayed.
+    # A pending tool call gets a failed result saying its outcome is unknown, so the model checks before
+    # repeating a write; the state then becomes one start_turn accepts. Returns whether anything changed.
+    def settle_interrupted(self):
+        state = self.context["call_state"]
+        pending = state.get("current_tool_call_id")
+        if not pending and state["status"] not in {"running", "waiting_tool"}:
+            return False
+        if pending:
+            tool_call = next(row["tool_call"] for row in self.context["messages"]
+                             if row.get("tool_call", {}).get("id") == pending)
+            self.finish_tool(tool_call, INTERRUPTED_TOOL_RESULT, status="failed")
+        self.update_task_state("interrupted", error="Service stopped during this turn; no tool was replayed")
+        return True
 
     # compact and restore call this before changing history; it can also be called explicitly.
     # Saves current memory, including unsaved records, to a unique file and returns that path.

@@ -229,16 +229,20 @@ function table(ctx) {
     <div class="import-table-end"><span>${h(t('showingFiltered', { shown: shown.length, total: rows.length, all: s.rows.length }))}</span>
     ${rows.length > shown.length ? button('show-more', t('showMore', { count: Math.min(rows.length - shown.length, 200) }), Boolean(s.editor || s.busy)) : ''}</div>`;
 }
-// One action: import the ticked rows the filters show, into the account chosen for this file.
+// Two actions: import the ticked rows the filters show into the account chosen for this file, and "Done",
+// which closes this file and returns to the first step. Done is the main action once rows were imported.
 function footer(ctx) {
   const s = ctx.state.importData, t = (key, vars) => importText(ctx, key, vars);
   if (!s.job && !s.pendingCommit) return '';
   if (s.pendingCommit) return `<div class="import-footer"><div><strong>${h(t('commitUncertain'))}</strong><p>${h(s.pendingCommit.key)}</p></div>${button('retry-commit', t(s.busy === 'committing' ? 'committing' : 'retryCommit'), Boolean(s.busy), true)}</div>`;
-  if (!editableImport(s.job) || !s.rows.length) return '';
-  const count = selectedRows(s).length, committing = s.busy === 'committing';
+  if (!reviewing(s.job) || !s.rows.length) return '';
+  const count = selectedRows(s).length, committing = s.busy === 'committing', editable = editableImport(s.job);
+  const finished = !editable || s.completedBatches > 0;
+  const done = button('finish', t('finish'), Boolean(s.busy || s.editor || s.rowsLoading), finished);
+  if (!editable) return `<div class="import-footer"><div><strong>${h(t('fileFinished'))}</strong><p>${h(t('finishHint'))}</p></div><div class="button-row">${done}</div></div>`;
   return `<div class="import-footer"><div><strong>${h(committing ? t('importingRows') : count ? t('selectedCount', { count }) : t('nothingSelected'))}</strong>
-    <p>${h(t('importTarget', { account: accountName(ctx, s.job.account_number) }))}${h(t('listSeparator'))}${h(t('footerHint'))}</p></div><div class="button-row">
-    ${button('import-selected', t(committing ? 'importingRows' : 'importSelected', { count }), locked(s) || !count, true)}</div></div>`;
+    <p>${h(t('importTarget', { account: accountName(ctx, s.job.account_number) }))}${h(t('listSeparator'))}${h(t('footerHint'))}${h(t('listSeparator'))}${h(t('finishHint'))}</p></div><div class="button-row">
+    ${done}${button('import-selected', t(committing ? 'importingRows' : 'importSelected', { count }), locked(s) || !count, !finished)}</div></div>`;
 }
 export function importParts(ctx) {
   const s = ctx.state.importData;

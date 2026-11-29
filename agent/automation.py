@@ -602,19 +602,35 @@ class AutomationStore:
                 db.execute("UPDATE AutomationRun SET status='running',finished_at=NULL WHERE id=?", (row["run_id"],))
             return self._decode(row), context, True
 
-    def finish_reply(self, ident, answer=None, error=None, next_insight_id=None):
+    def finish_reply(self, ident, answer=None, error=None, next_insight_id=None, *, is_read=False):
+        """Settle a running reply. The item turns unread so the page shows the follow-up, unless the user
+        already saw the outcome where they answered (is_read=True for a reply typed into the chat)."""
         with self.transaction() as db:
             row = self._require(db, "AgentInsight", ident)
             reply = json.loads(row["reply"])
             reply.update(answer=answer, error=error, next_insight_id=next_insight_id,
                          finished_at=stamp(utc_now()))
-            db.execute("UPDATE AgentInsight SET reply_state=?,reply=?,is_read=0,updated_at=? WHERE id=? AND reply_state='running'",
-                       ("failed" if error else "completed", json.dumps(reply, ensure_ascii=False), reply["finished_at"], ident))
+            db.execute("UPDATE AgentInsight SET reply_state=?,reply=?,is_read=?,updated_at=? WHERE id=? AND reply_state='running'",
+                       ("failed" if error else "completed", json.dumps(reply, ensure_ascii=False), int(is_read),
+                        reply["finished_at"], ident))
         return self.insight(ident)
 
-    def recover_replies(self):
+    def reopen_reply(self, ident):
+        """Put a claimed question back to waiting when its turn never began, so it can be answered again."""
         with self.transaction() as db:
-            for row in db.execute("SELECT id,reply FROM AgentInsight WHERE reply_state='running'").fetchall():
+            changed = db.execute("""UPDATE AgentInsight SET reply_state='waiting_reply',reply='{}',updated_at=?
+                WHERE id=? AND reply_state='running' AND reply_context IS NOT NULL""", (stamp(utc_now()), ident)).rowcount
+        return bool(changed)
+
+    def recover_replies(self, context_dir=None):
+        """At startup, a reply the service died on is failed, unless its conversation never left the question
+        (the checkpoint file still waits on it): then the question is simply open again."""
+        with self.transaction() as db:
+            for row in db.execute("SELECT id,session_id,reply FROM AgentInsight WHERE reply_state='running'").fetchall():
+                if context_dir and row["session_id"] and session_waits_on(row["session_id"], context_dir, row["id"]):
+                    db.execute("UPDATE AgentInsight SET reply_state='waiting_reply',reply='{}',updated_at=? WHERE id=?",
+                               (stamp(utc_now()), row["id"]))
+                    continue
                 reply = json.loads(row["reply"])
                 reply.update(error="Service stopped while processing the reply; review before retrying",
                              finished_at=stamp(utc_now()))
@@ -636,6 +652,24 @@ def save_waiting_reply(manager):
 def reply_to_insight(store, ident, message, key, context_dir):
     """Resume a saved turn synchronously; duplicate submissions return the stored outcome."""
     import agent as agent_module
+    try:
+        return resume_insight_reply(store, ident, message, key, context_dir)[0]
+    except agent_module.FinalAnswerFormatError as error:
+        raise AutomationError("Reply execution failed; see the information detail for the recorded error", 502) from error
+
+
+def resume_insight_reply(store, ident, message, key, context_dir, *, prompt=None, response_format=None,
+                         user_message=None, mark_read=False):
+    """Resume the turn that asked this question; return (updated information item, this run's output).
+
+    The output is what the resumed conversation produced in the requested format, or None when this key
+    was submitted before: that outcome is in the item's reply field. prompt is the model-facing text when
+    it differs from the stored reply message (the chat endpoint wraps the typed message with its language
+    and page hints); response_format overrides the format saved with the question; user_message is the
+    text the chat history shows for this turn; mark_read says the user sees the outcome where they
+    answered, so the item does not turn unread. A FinalAnswerFormatError is recorded on the item and then
+    raised as is, so the chat endpoint can keep its public message for it."""
+    import agent as agent_module
     from context_manager import context_lock, load_context, ContextBusyError
     row = store.insight(ident)
     path = Path(context_dir) / f"session_{row['session_id']}.md" if row["session_id"] else None
@@ -643,7 +677,7 @@ def reply_to_insight(store, ident, message, key, context_dir):
         with context_lock(path, blocking=False) if path else nullcontext():
             row, context, claimed = store.claim_reply(ident, message, key)
             if not claimed:
-                return row
+                return row, None
             scope, token = None, None
             try:
                 if row["run_id"]:
@@ -652,30 +686,85 @@ def reply_to_insight(store, ident, message, key, context_dir):
                              "context": context, "token_estimate": run["token_estimate"]}
                     token = _run_scope.set(scope)
                     answer = execute_automation(run, scope, reply=message, resume_context=context, reply_to=ident)
+                    output = answer
                     latest = scope["context"]
                     status = "waiting_reply" if latest["call_state"]["status"] == "waiting_reply" else "succeeded"
                     store.finish(run["id"], status, result=answer, context=latest, token_estimate=scope["token_estimate"])
                 else:
                     state = context["call_state"]
-                    output = agent_module.qwenMax(str(Path(__file__).resolve().parent), message,
+                    output = agent_module.qwenMax(str(Path(__file__).resolve().parent), prompt or message,
                         session_id=row["session_id"], context_dir=context_dir, model=state["resume_model"],
-                        response_format=state.get("resume_format", "text"), resume_context=context, reply_to=ident)
+                        response_format=response_format or state.get("resume_format", "text"),
+                        user_message=user_message, resume_context=context, reply_to=ident)
                     answer = output["answer"] if isinstance(output, dict) else output
                     latest = load_context(path)
                 next_id = latest["call_state"].get("waiting_insight_id")
-                return store.finish_reply(ident, answer=answer, next_insight_id=next_id)
+                return store.finish_reply(ident, answer=answer, next_insight_id=next_id, is_read=mark_read), output
             except Exception as error:
                 if scope:
                     store.finish(row["run_id"], "failed", error=str(error), context=scope["context"],
                                  token_estimate=scope["token_estimate"])
-                store.finish_reply(ident, error=str(error))
                 status = 409 if isinstance(error, ContextBusyError) else 502
+                # A failure before the resumed turn was saved leaves the conversation on its question. The
+                # question stays open for another attempt instead of a dead end that no reply can leave.
+                if path is not None and session_waits_on(row["session_id"], context_dir, ident) and store.reopen_reply(ident):
+                    log.warning("Reply to %s could not start (%s); the question is open again", ident, type(error).__name__)
+                    raise AutomationError("The reply could not start; the question is still open, try again", status) from error
+                store.finish_reply(ident, error=str(error), is_read=mark_read)
+                if isinstance(error, agent_module.FinalAnswerFormatError):
+                    raise
                 raise AutomationError("Reply execution failed; see the information detail for the recorded error", status) from error
             finally:
                 if token is not None:
                     _run_scope.reset(token)
     except ContextBusyError as error:
         raise AutomationError(str(error), 409) from error
+
+
+def waiting_insight_for_session(session_id, context_dir):
+    """The question a chat session is paused on, or None when its next message starts an ordinary turn."""
+    from context_manager import load_context
+    path = Path(context_dir) / f"session_{session_id}.md"
+    if not path.exists():
+        return None
+    state = load_context(path)["call_state"]
+    return state.get("waiting_insight_id") if state.get("status") == "waiting_reply" else None
+
+
+def session_waits_on(session_id, context_dir, ident):
+    """Whether the conversation's checkpoint still waits on this question; a damaged file counts as no."""
+    try:
+        return waiting_insight_for_session(session_id, context_dir) == ident
+    except (OSError, ValueError):
+        return False
+
+
+def reply_from_chat(store, session_id, context_dir, *, prompt, response_format="text", user_message=None):
+    """Answer the question a chat session is paused on with the message typed into the chat box.
+
+    Returns None when the session is not waiting, so the caller runs an ordinary turn. Otherwise the paused
+    turn resumes exactly as a reply from the Agent information page would, and the item records the typed
+    message and the answer the same way, read already, since the user sees the outcome in the chat. The
+    caller holds the session's context lock, so the check and the resume see one state. The idempotency
+    key comes from the question and the message: an identical message that arrives while the question is
+    still open reads the stored outcome instead of running the model again; once the resumed turn has
+    moved the conversation on, the same text is an ordinary new message."""
+    ident = waiting_insight_for_session(session_id, context_dir)
+    if ident is None:
+        return None
+    from chat_history import public_user_message
+    message = user_message if user_message is not None else public_user_message(prompt)
+    key = "chat:" + hashlib.sha256(f"{ident}\n{message}".encode("utf-8")).hexdigest()
+    row, output = resume_insight_reply(store, ident, message, key, context_dir, prompt=prompt,
+                                       response_format=response_format, user_message=user_message, mark_read=True)
+    if output is not None:
+        return output
+    reply = row["reply"]
+    if reply.get("error"):
+        raise AutomationError("This reply was already submitted and failed; see the Agent information item", 502)
+    if reply.get("answer") is None:
+        raise AutomationError("This reply was already submitted and is still being processed", 409)
+    return reply["answer"]
 
 
 @contextmanager
@@ -944,6 +1033,26 @@ class AutomationRuntime:
         if self.lock_file:
             self.lock_file.close()
             self.lock_file = None
+
+    def recover_interrupted(self):
+        """Settle runs that a dead process left running, without starting the worker.
+
+        Service startup calls this even when automation is disabled: such a run blocks every reply to an
+        automatic task's question and the task's deletion. The scheduler lock is held for the update, so
+        a run that a live worker is executing is never reclassified; returns False when nothing was done
+        because the lock is held, by this runtime's worker or by another process."""
+        if self.lock_file:
+            return False
+        try:
+            self._lock()
+        except RuntimeError:
+            log.warning("Automation lock is held by another worker; interrupted runs were left for it")
+            return False
+        try:
+            self.store.recover_interrupted()
+        finally:
+            self._unlock()
+        return True
 
     def start(self):
         if self.thread and self.thread.is_alive():

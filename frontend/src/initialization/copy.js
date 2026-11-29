@@ -170,6 +170,8 @@ const labels = {
   receiptSenderPending: ['下一步填写', '次のステップで入力', 'Set in the next step'],
   changeReceiptSender: ['修改票据发件邮箱', 'レシート送信元を変更', 'Change receipt sender'],
   receiptAccountScope: ['银行账户显示已绑定的银行邮箱；其他账户的票据发件邮箱在下一步填写，不代表票据已自动分配到账户。', '銀行口座には紐付けた送信元を表示します。その他の口座のレシート送信元は次のステップで設定します。口座への自動振り分けを意味するものではありません。', 'Bank accounts show their linked sender. Set the receipt sender for other accounts in the next step; this does not assign receipts to an account automatically.'],
+  receiptSenderNoMailTitle: ['邮箱里还没有这个地址发来的邮件', 'この送信元からのメールはまだありません', 'No mail from this address yet'],
+  receiptSenderNoMail: ['已保存。已连接的邮箱里目前找不到这个地址发来的邮件，请确认没有写错；如果还没用它发过票据，可以忽略。', '保存しました。接続したメールにはこのアドレスからのメールがまだ見つかりません。入力に誤りがないか確認してください。まだレシートを送っていない場合は無視して構いません。', 'Saved. Your connected mailboxes have no mail from this address yet. Check it for typos; if you have not sent a receipt from it yet, you can ignore this.'],
   receiptEmailInvalid: ['请输入一个完整的发件邮箱，不要填写多个地址或邮件查询条件。', '完全なメールアドレスを 1 件入力してください。複数のアドレスや検索条件は入力できません。', 'Enter one complete sender email, not a list or mail search expression.'],
   receiptUnavailable: ['票据发件邮箱尚未接入后端，暂不能保存或完成此项设置。', 'レシート送信元はバックエンドの対応待ちのため、まだ保存・完了できません。', 'Receipt sender setup awaits backend support. It cannot be saved or completed yet.'],
   receiptRequired: ['请确认并保存票据发件邮箱后继续。', 'レシート送信元を確認・保存してから続行してください。', 'Confirm and save the receipt sender before continuing.'],

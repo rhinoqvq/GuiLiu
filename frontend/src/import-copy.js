@@ -243,6 +243,10 @@ const copy = [
   ['importTarget', '记入“{account}”', '記帳先「{account}」', 'Into “{account}”'],
   ['importingRows', '正在导入…', '取り込み中…', 'Importing…'],
   ['importedRows', '已导入 {count} 条。', '{count} 件を取り込みました。', 'Imported {count} rows.'],
+  ['importedRowsPartial', '已导入 {count} 条，{failed} 条未成功，请查看表中的说明。', '{count} 件を取り込みました。{failed} 件は取り込めませんでした。表の説明を確認してください。', 'Imported {count} rows; {failed} were not imported, see the notes in the table.'],
+  ['finish', '完成', '完了', 'Done'],
+  ['finishHint', '点“完成”结束这个文件的导入，回到选择文件。', '「完了」でこのファイルの取込を終え、ファイル選択に戻ります。', '“Done” closes this file and returns to choosing a file.'],
+  ['fileFinished', '这个文件的记录已全部处理。', 'このファイルの明細はすべて処理済みです。', 'Every row of this file has been handled.'],
 ];
 export const IMPORT_TRANSLATIONS = Object.fromEntries(['zh', 'ja', 'en'].map((lang, i) =>
   [lang, Object.fromEntries(copy.map(([key, ...values]) => ['import' + key[0].toUpperCase() + key.slice(1), values[i]]))]));

@@ -52,7 +52,7 @@ DEFAULTS = {
         "vector_mail_query": "in:inbox", "vector_mail_max_results": 10, "adr_ocr_limit": 10,
     },
     "adr": {"enabled": True, "interval_seconds": 7200, "new_mail_enabled": True,
-            "output_tokens": 4096, "max_react_steps": 8},
+            "output_tokens": 4096, "max_react_steps": 8, "backfill_per_run": 50},
     "automation": {"enabled": True},
 }
 ENV_OVERRIDES = {
@@ -100,7 +100,7 @@ def validate_settings(data):
                 if type(value) is not bool:
                     raise ValueError(f"{name} must be a boolean")
             elif type(default) is int:
-                minimum = 0 if name in {"loop.vector_mail_max_results", "loop.adr_ocr_limit"} else 1
+                minimum = 0 if name in {"loop.vector_mail_max_results", "loop.adr_ocr_limit", "adr.backfill_per_run"} else 1
                 is_interval = name.endswith("interval_seconds")
                 valid_type = type(value) in (int, float) if is_interval else type(value) is int
                 if not valid_type or not math.isfinite(value) or value < minimum:

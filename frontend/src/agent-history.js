@@ -8,7 +8,8 @@ const validSessionMeta = meta => validSessionId(meta?.session_id) && typeof meta
   && Number.isFinite(Date.parse(meta.created_at)) && Number.isFinite(Date.parse(meta.updated_at));
 export const validChatMessage = message => message && ['user', 'assistant'].includes(message.role)
   && typeof message.id === 'string' && message.id.length > 0 && typeof message.content === 'string' && Number.isFinite(Date.parse(message.timestamp));
-export const historySendBlocked = state => Boolean(state.agentLoading || state.agentHistory?.loading || state.agentHistory?.remoteRunning || state.agentHistory?.remoteWaiting
+// A conversation waiting on the Agent's question keeps the composer open: the next message answers it.
+export const historySendBlocked = state => Boolean(state.agentLoading || state.agentHistory?.loading || state.agentHistory?.remoteRunning
   || state.agentHistory?.removal?.pending || (state.agentHistory?.removal && state.agentHistory.removal.sessionId === state.agentHistory.sessionId)
   || (state.agentHistory?.listLoading && !state.agentHistory.hadSelection && !state.agentHistory.isNew));
 const statuses = new Set(['running', 'waiting_reply', 'completed', 'failed', 'cancelled', 'limit_reached', 'interrupted']);
@@ -89,13 +90,13 @@ const freshState = (sessionId, isNew, hadSelection) => ({ sessionId, isNew, hadS
 const publicError = error => ({ status: Number(error.status) || 0, message: String(error.message || 'Request failed').slice(0, 1000) });
 
 export function createChatHistory({ state, api, getSession, getService, getPending = () => null, getSessionMeta = () => null, cacheSessionMeta = () => {}, isSending, activate, forget, persist, changed }) {
-  let epoch = 0, listEpoch = 0, request, listRequest, canvasRequest, pollTimer, visible = false, opening;
+  let epoch = 0, listEpoch = 0, request, listRequest, canvasRequest, pollTimer, visible = false, opening, polling = false;
   const removals = new Map();
   let canvasTurns = [], canvasComplete = false;
   const supported = () => typeof api.getChatHistory === 'function' && typeof api.listChatSessions === 'function';
   const notify = () => { persist(); changed(); };
   const invalidate = () => {
-    epoch++; request?.abort(); canvasRequest?.abort(); request = canvasRequest = null; clearTimeout(pollTimer);
+    epoch++; request?.abort(); canvasRequest?.abort(); request = canvasRequest = null; clearTimeout(pollTimer); polling = false;
     if (state.agentHistory) { state.agentHistory.loading = false; state.agentHistory.loadingMore = false; }
   };
   function reset({ isNew = false, hadSelection = true, keepList = false, removal = null } = {}) {
@@ -154,7 +155,7 @@ export function createChatHistory({ state, api, getSession, getService, getPendi
   function poll() {
     clearTimeout(pollTimer);
     if (visible && (state.agentHistory.remoteRunning || state.agentHistory.remoteWaiting) && !state.agentHistory.error && !state.agentHistory.removal && !state.agentHistory.rename?.saving && !isSending()) {
-      pollTimer = setTimeout(() => { void refresh(); }, state.agentHistory.remoteWaiting ? 15000 : 4000);
+      pollTimer = setTimeout(() => { void refresh({ quiet: true }); }, state.agentHistory.remoteWaiting ? 15000 : 4000);
     }
   }
   async function recoverCanvas(startPage, token) {
@@ -182,13 +183,14 @@ export function createChatHistory({ state, api, getSession, getService, getPendi
       if (token === epoch && !controller.signal.aborted) { h.canvasError = publicError(error); notify(); }
     }
   }
-  async function refresh({ older = false, latest = false } = {}) {
+  async function refresh({ older = false, latest = false, quiet = false } = {}) {
     const h = state.agentHistory;
-    if (!supported() || isSending() || h.rename?.saving || h.removal?.pending || h.removal?.sessionId === h.sessionId || h.isNew || h.loading || h.loadingMore || (older && (!h.hasMore || h.error))) return;
+    if (!supported() || isSending() || h.rename?.saving || h.removal?.pending || h.removal?.sessionId === h.sessionId || h.isNew || h.loading || h.loadingMore || polling || (older && (!h.hasMore || h.error))) return;
     const token = epoch, sid = getSession(), service = getService(), cursor = h.cursor;
     const controller = new AbortController(); request = controller;
-    if (older) h.loadingMore = true; else h.loading = true;
-    h.error = null; h.canvasError = null; changed();
+    // A background poll leaves the composer and the controls as they are; only a user-visible load shows progress.
+    if (older) h.loadingMore = true; else if (quiet) polling = true; else h.loading = true;
+    if (!quiet) { h.error = null; h.canvasError = null; changed(); }
     try {
       const page = historyPage(await api.getChatHistory(sid, { limit: 20, ...(older ? { before_id: cursor } : {}) }, controller.signal, service), sid);
       if (token !== epoch || controller.signal.aborted || isSending()) return;
@@ -206,7 +208,7 @@ export function createChatHistory({ state, api, getSession, getService, getPendi
     } catch (error) {
       if (token === epoch && !controller.signal.aborted) h.error = publicError(error);
     } finally {
-      if (token === epoch) { h.loading = false; h.loadingMore = false; notify(); poll(); }
+      if (token === epoch) { polling = false; h.loading = false; h.loadingMore = false; notify(); poll(); }
     }
   }
   async function list({ more = false } = {}) {

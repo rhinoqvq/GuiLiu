@@ -466,11 +466,26 @@ export class ApiClient {
     });
   }
 
+  // The chat text travels in a JSON body: in the query string a long message overflows the 16 KiB request line (431).
+  // An Agent from before the body existed reads only the query string and answers 422 while it validates the
+  // request, before any work starts; only that answer sends the same fields once more as a query string.
+  async agentUserRequest(query, signal) {
+    const path = this.agentBase() + '/user';
+    try {
+      return await this.request(path, {
+        method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: query.prompt, session_id: query.session_id ?? null, response_format: query.response_format ?? 'text',
+          user_message: query.user_message ?? null, language: query.language }),
+      });
+    } catch (error) {
+      if (error.status !== 422) throw error;
+      return this.request(path + '?' + new URLSearchParams(query), { method: 'POST', signal });
+    }
+  }
+
   sendAgent(prompt, sessionId, agentPath, userMessage) {
     if (agentPath && agentPath !== this.settings().agentPath) return new ApiClient(() => ({ ...this.settings(), agentPath })).sendAgent(prompt, sessionId, undefined, userMessage);
-    return this.request(this.agentBase() + "/user?" + new URLSearchParams({ prompt, language: this.settings().language || 'zh', ...(sessionId ? { session_id: sessionId } : {}), ...(userMessage != null ? { user_message: userMessage } : {}) }), {
-      method: "POST",
-    });
+    return this.agentUserRequest({ prompt, language: this.settings().language || 'zh', ...(sessionId ? { session_id: sessionId } : {}), ...(userMessage != null ? { user_message: userMessage } : {}) });
   }
 
   openAgentStream(body, signal, agentPath) {
@@ -486,9 +501,7 @@ export class ApiClient {
 
   sendStructuredAgent(prompt, sessionId, agentPath, signal, userMessage) {
     if (agentPath && agentPath !== this.settings().agentPath) return new ApiClient(() => ({ ...this.settings(), agentPath })).sendStructuredAgent(prompt, sessionId, undefined, signal, userMessage);
-    return this.request(this.agentBase() + '/user?' + new URLSearchParams({ prompt, language: this.settings().language || 'zh', session_id: sessionId, response_format: 'structured', ...(userMessage != null ? { user_message: userMessage } : {}) }), {
-      method: 'POST', signal,
-    });
+    return this.agentUserRequest({ prompt, language: this.settings().language || 'zh', session_id: sessionId, response_format: 'structured', ...(userMessage != null ? { user_message: userMessage } : {}) }, signal);
   }
 
   async discoverAgentTransport(signal, agentPath) {

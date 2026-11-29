@@ -210,8 +210,10 @@ class DBmanage :
              payload["main_category"], payload["sub_category"], payload["account"],
              payload["detail_category"], payload["msgid"] or None))
         number = cursor.lastrowid
+        # Only bank mail, receipts and the Agent's classify-write name the message a bill came from; a bill typed
+        # into the UI or imported from a file has none and stays subject to the hard credit-limit check.
         sync = assets.apply_dealing_change(connection, None, assets.read_dealing(connection, number),
-                                          operation_id, payload["settled_amount"])
+                                          operation_id, payload["settled_amount"], automatic=bool(payload["msgid"]))
         return {"DealingNumber": number, "balance_sync": sync}
 
     def C_for_DealingDate(self, shop_name, price, CurrencyTypeNumber, isotime, main_category, sub_category, AccountNumber, detail_category="", msgid=None, operation_id=None, settled_amount=None, check_ocr_duplicate=False):
@@ -574,15 +576,64 @@ class DBmanage :
         try:
             cursor.execute(
                 """
-            INSERT INTO UnknownShopName (TitleValue) VALUES (?)
+            INSERT INTO UnknownShopName (TitleValue) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM UnknownShopName WHERE TitleValue = ?)
             """,
-                (key,)
+                (key, key)
             )
             conn.commit()
             row = cursor.fetchone()
             cursor.close()
         except Exception as e:
             print(f"Error occurred: {e}")
+
+    # A merchant-memory answer reused this many times in a row goes into ShopName (the exact lookup before memory).
+    SHOP_NAME_PROMOTE_AFTER = 3
+
+    @staticmethod
+    def ensure_shop_name_candidates(conn):
+        conn.execute("""CREATE TABLE IF NOT EXISTS ShopNameCandidate (
+            Key TEXT PRIMARY KEY, ShopName TEXT NOT NULL, MainCategory TEXT NOT NULL, SubCategory TEXT NOT NULL,
+            Reuses INTEGER NOT NULL, UpdatedAt TEXT NOT NULL)""")
+
+    def note_shop_name_reuse(self, raw_shop_name, shop_name, main_category, sub_category):
+        """Count one merchant-memory hit for this merchant key; the same answer three times in a row is saved to
+        ShopName, so the next bill is answered without the memory search. A different answer starts the count over.
+        Returns True when this hit promoted the key."""
+        from merchant_names import merchant_key
+        key = merchant_key(raw_shop_name)
+        answer = (str(shop_name), str(main_category), str(sub_category))
+        if not key or not all(answer):
+            return False
+        with closing(sqlite3.connect(self.DBname, timeout=10)) as conn, conn:
+            self.ensure_shop_name_candidates(conn)
+            if conn.execute("SELECT 1 FROM ShopName WHERE key = ?", (key,)).fetchone():
+                return False
+            row = conn.execute("SELECT ShopName, MainCategory, SubCategory, Reuses FROM ShopNameCandidate WHERE Key = ?",
+                               (key,)).fetchone()
+            reuses = row[3] + 1 if row and tuple(row[:3]) == answer else 1
+            if reuses >= self.SHOP_NAME_PROMOTE_AFTER:
+                conn.execute("INSERT INTO ShopName (key, MainCategory, SubCategory, ShopName) VALUES (?, ?, ?, ?)",
+                             (key, answer[1], answer[2], answer[0]))
+                conn.execute("DELETE FROM ShopNameCandidate WHERE Key = ?", (key,))
+                return True
+            conn.execute("""INSERT INTO ShopNameCandidate (Key, ShopName, MainCategory, SubCategory, Reuses, UpdatedAt)
+                VALUES (?, ?, ?, ?, ?, datetime('now')) ON CONFLICT(Key) DO UPDATE SET ShopName = excluded.ShopName,
+                MainCategory = excluded.MainCategory, SubCategory = excluded.SubCategory, Reuses = excluded.Reuses,
+                UpdatedAt = excluded.UpdatedAt""", (key, *answer, reuses))
+        return False
+
+    @classmethod
+    def follow_shop_name_correction(cls, conn, old_answer, changes):
+        """A correction in the ledger (ShopName / MainCategory / SubCategory) also rewrites saved ShopName rows with
+        the old answer and drops promotion counts toward it. Runs inside the caller's transaction."""
+        changes = {field: value for field, value in changes.items() if field in {"ShopName", "MainCategory", "SubCategory"}}
+        if not changes:
+            return
+        conn.execute("UPDATE ShopName SET " + ", ".join(field + " = ?" for field in changes)
+                     + " WHERE ShopName = ? AND MainCategory = ? AND SubCategory = ?", [*changes.values(), *old_answer])
+        cls.ensure_shop_name_candidates(conn)
+        conn.execute("DELETE FROM ShopNameCandidate WHERE ShopName = ? AND MainCategory = ? AND SubCategory = ?",
+                     tuple(old_answer))
 
     def C_for_ShopName(self, key, main_category, sub_category, shop_name):
         """

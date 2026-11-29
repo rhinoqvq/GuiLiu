@@ -10,6 +10,7 @@ import { beginGmailAuthorization } from './gmail-authorization.js';
 import { vectorProgressMarkup, updateVectorProgress } from './vector-progress.js';
 import { MAIL_PROVIDERS, mailboxMarkup, syncMailbox, mailboxNames, mailReady, defaultMailPanel, defaultGmailMethod } from './mailbox-view.js';
 import { mailRangeMarkup, syncMailRange, lockedMailQuery } from './mail-range-view.js';
+import { receiptSenderUnseen } from './receipt-sender.js';
 
 export function mountInitializationView({ root, controller, language = 'zh', backendPath, local = true,
   onLanguage = () => {}, onBackend = () => {}, query = '', onQuery = () => {} }) {
@@ -67,7 +68,7 @@ export function mountInitializationView({ root, controller, language = 'zh', bac
       if (!gmailMethod) gmailMethod = defaultGmailMethod(current.status);
       body = mailboxMarkup(t, current.status, mailPanel, gmailMethod);
     }
-    if (step === 'ocr_source') body = `<p class="setup-lead">${e(t('ocrSourceNote'))}</p><div class="setup-card">${field(t('receiptSenderEmail'), 'email', current.ocrDraft, 'type="email" maxlength="254" autocomplete="email" spellcheck="false" required')}</div>`;
+    if (step === 'ocr_source') body = `<p class="setup-lead">${e(t('ocrSourceNote'))}</p><div class="setup-card">${field(t('receiptSenderEmail'), 'email', current.ocrDraft, 'type="email" maxlength="254" autocomplete="email" spellcheck="false" required')}</div><div class="setup-mail-warning" data-receipt-unseen role="status" hidden><strong>${e(t('receiptSenderNoMailTitle'))}</strong><p>${e(t('receiptSenderNoMail'))}</p></div>`;
     if (step === 'vector_db') {
       // The same filter goes to every connected mailbox, so the custom-search hint describes the syntax they all accept.
       const providers = current.status.mail?.providers || ['gmail'], locked = lockedMailQuery(current.status);
@@ -151,6 +152,8 @@ export function mountInitializationView({ root, controller, language = 'zh', bac
     if (fieldset && step !== 'account_confirmation') fieldset.disabled = current.posting || processing || current.finishing || !local || Boolean(current.ocrPending) || (completed(current.status, step) && !['api_keys', 'gmail', 'ocr_source'].includes(step));
     const email = step === 'ocr_source' && root.querySelector('[name="email"]');
     if (email && email.value !== current.ocrDraft) email.value = current.ocrDraft;
+    const unseen = step === 'ocr_source' && root.querySelector('[data-receipt-unseen]');
+    if (unseen) unseen.hidden = !receiptSenderUnseen(current.status, current.ocrDraft);
     const submit = root.querySelector('[data-setup-submit]');
     if (submit) {
       const done = completed(current.status, step), repair = done && ['api_keys', 'gmail', 'ocr_source'].includes(step);

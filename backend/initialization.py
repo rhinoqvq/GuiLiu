@@ -122,6 +122,8 @@ def bootstrap_database(db_path):
             SubDealingNumber INTEGER NOT NULL, price REAL, Quantity REAL, msgid TEXT);
         CREATE TABLE IF NOT EXISTS ShopName (key TEXT, MainCategory TEXT, SubCategory TEXT, ShopName TEXT);
         CREATE TABLE IF NOT EXISTS UnknownShopName (TitleValue TEXT);
+        CREATE TABLE IF NOT EXISTS ShopNameCandidate (Key TEXT PRIMARY KEY, ShopName TEXT NOT NULL,
+            MainCategory TEXT NOT NULL, SubCategory TEXT NOT NULL, Reuses INTEGER NOT NULL, UpdatedAt TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS DoneList (MsgID TEXT);
         CREATE TABLE IF NOT EXISTS OCRresults (msgid TEXT, OCRresults TEXT, SID TEXT);
         CREATE TABLE IF NOT EXISTS ReceivableTable (
@@ -278,6 +280,17 @@ def ocr_source_settings():
     return {"email": email, "configured": email is not None}
 
 
+def receipt_sender_mail_count(email):
+    """Mail the connected mailboxes already hold from the receipt sender. A mistyped address is accepted and then
+    silently matches nothing, so setup shows a zero as a warning. None when the mailboxes cannot be read now; the
+    address is saved either way."""
+    try:
+        return len(MailClient("from:" + email).get_all_msgid())
+    except Exception as error:
+        logging.getLogger("uvicorn.error").warning("Receipt sender check failed: %s", type(error).__name__)
+        return None
+
+
 class Initialization:
     def __init__(self, db_path, agent_url):
         self.db_path, self.agent_url = str(db_path), agent_url.rstrip("/")
@@ -377,6 +390,9 @@ class Initialization:
         if not mail["authorized"]:
             missing.append("mail_authorization")
         ocr_source = ocr_source_settings()
+        # How many mails came from the saved sender when it was saved; a check of an earlier address does not apply.
+        check = state.get("ocr_source_check") or {}
+        ocr_source["mails"] = check.get("mails") if ocr_source["configured"] and check.get("email") == ocr_source["email"] else None
         done = list(STEPS) if state["initialized"] else list(state["completed_steps"])
         if not state["initialized"] and not ocr_source["configured"] and "ocr_source" in done:
             done.remove("ocr_source")
@@ -450,7 +466,8 @@ class Initialization:
                 except ValueError as error:
                     raise SetupError("OCR source requires one valid sender email in data.email") from error
                 update_settings({"loop": {"ocr_mail_query": "from:" + data.email}})
-                self.finish_step("ocr_source")
+                self.finish_step("ocr_source", ocr_source_check={
+                    "email": data.email, "mails": receipt_sender_mail_count(data.email)})
             else:
                 if request.data:
                     raise SetupError("Complete does not accept parameters")
@@ -829,11 +846,11 @@ class Initialization:
             return self.status()
         return {**self.status(), **self.authorize()}
 
-    def finish_step(self, step):
+    def finish_step(self, step, **values):
         with self.lock:
             state = self.state()
             state["completed_steps"] = list(dict.fromkeys(state["completed_steps"] + [step]))
-            state.update(active_step=None, error=None)
+            state.update(active_step=None, error=None, **values)
             self.save_state(state)
 
     def progress(self, **values):

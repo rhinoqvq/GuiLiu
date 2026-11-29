@@ -30,6 +30,14 @@ def utc_now():
     return datetime.now(timezone.utc)
 
 
+def backfill_per_run():
+    # Older mail bills outside the latest 100 that ADR never tried, taken newest first each round; 0 turns it off.
+    value = get_setting("adr.backfill_per_run", 50)
+    if type(value) is not int or value < 0:
+        raise ValueError("adr.backfill_per_run must be a non-negative integer")
+    return value
+
+
 def interval_seconds():
     value = float(get_setting("adr.interval_seconds", 7200, "ABK_ADR_INTERVAL_SECONDS"))
     if not 0 < value < float("inf"):
@@ -77,6 +85,25 @@ def recent_status(db_path):
     return [dict(row) for row in rows]
 
 
+def backfill_status(db_path, limit):
+    """Bills older than the latest 100 that came from mail or a receipt, have no detail lines and were never
+    tried: the first import adds whole years at once, and only the newest 100 would ever be enriched. Each gets one
+    match attempt; a transport failure is retried after the interval like any other."""
+    if limit <= 0:
+        return []
+    with connect(db_path) as conn:
+        rows = conn.execute("""
+            SELECT d.DealingNumber, COALESCE(s.AttemptCount, 0) AS AttemptCount,
+                   COALESCE(s.Matched, 0) AS Matched, s.LastAttemptAt
+            FROM DealingData d LEFT JOIN ADRMatchStatus s USING (DealingNumber)
+            WHERE d.DealingNumber NOT IN (SELECT DealingNumber FROM DealingData ORDER BY DealingNumber DESC LIMIT 100)
+              AND COALESCE(d.msgid, '') <> '' AND COALESCE(d.ADRresult, 0) = 0
+              AND COALESCE(s.AttemptCount, 0) = 0 AND COALESCE(s.Matched, 0) = 0
+            ORDER BY d.DealingNumber DESC LIMIT ?
+        """, (limit,)).fetchall()
+    return [dict(row) for row in rows]
+
+
 def recent_bills(db_path):
     with connect(db_path) as conn:
         return [dict(row) for row in conn.execute(
@@ -95,21 +122,24 @@ def is_due(row, interval, now):
     return (now - last).total_seconds() >= interval
 
 
-def claim_job(db_path, dealing_number, interval, now=None):
+def claim_job(db_path, dealing_number, interval, now=None, backfill=False):
     now = now or utc_now()
     token = now.isoformat(timespec="microseconds")
     with connect(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        eligible = conn.execute("""
+        recent = conn.execute("""
             SELECT 1 FROM (
                 SELECT DealingNumber FROM DealingData ORDER BY DealingNumber DESC LIMIT 100
             ) WHERE DealingNumber = ?
         """, (dealing_number,)).fetchone()
-        if not eligible:
+        # A backfill claim holds for an older mail bill only (see backfill_status).
+        if not recent and not (backfill and conn.execute(
+                "SELECT 1 FROM DealingData WHERE DealingNumber = ? AND COALESCE(msgid, '') <> ''",
+                (dealing_number,)).fetchone()):
             return None
         conn.execute("INSERT OR IGNORE INTO ADRMatchStatus (DealingNumber) VALUES (?)", (dealing_number,))
         row = conn.execute("SELECT * FROM ADRMatchStatus WHERE DealingNumber = ?", (dealing_number,)).fetchone()
-        if not is_due(row, interval, now):
+        if not is_due(row, interval, now) or (not recent and row["AttemptCount"]):
             return None
         # The timestamp also identifies this attempt. A late response cannot commit a newer attempt.
         conn.execute("UPDATE ADRMatchStatus SET LastAttemptAt = ? WHERE DealingNumber = ?", (token, dealing_number))
@@ -267,13 +297,17 @@ class ADRScheduler:
 
     def run_once(self, session):
         summary = Counter()
-        for row in recent_status(self.db_path):
+        rows = [(row, False) for row in recent_status(self.db_path)]
+        rows += [(row, True) for row in backfill_status(self.db_path, backfill_per_run())]
+        for row, backfill in rows:
             if self.stop_event.is_set():
                 break
             bid = row["DealingNumber"]
-            claim = claim_job(self.db_path, bid, self.interval)
+            claim = claim_job(self.db_path, bid, self.interval, backfill=backfill)
             if claim is None:
                 continue
+            if backfill:
+                summary["backfill"] += 1
             token = claim["attempt_token"]
             try:
                 response = session.post(self.agent_url + "/agent/adr/enrich", json={

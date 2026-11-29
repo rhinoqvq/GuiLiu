@@ -3,7 +3,8 @@ from runtime_settings import configure_utf8
 configure_utf8()
 
 from zhenze import zhenze
-from mail_access import MailClient as gmailM
+import imaplib
+from mail_access import MailAccessError, MailClient as gmailM
 from database import DBmanage
 import assets
 from categorization import category
@@ -46,6 +47,7 @@ VECTOR_MAIL_LIMIT = get_setting("loop.vector_mail_max_results", 10)
 # Keep the legacy argument default for callers; OCR now uses the single mail step.
 ADR_OCR_LIMIT = get_setting("loop.adr_ocr_limit", 10)
 DAILY_MAIL_SCAN_LIMIT = 50
+OCR_SCAN_MAX_UNREADABLE = 5   # unreadable mails in a row before an image scan gives up
 
 DB = DBmanage(database_path())
 CTG = category(101)
@@ -144,6 +146,8 @@ def get_bank_email(mailaddress, mail_name, account_number=1000, account_ref=""):
                     title_value
                 )
                 print("向量数据库返回结果，shop_name: " + str(shop_name) + ", main_category: " + str(main_category) + ", sub_category: " + str(sub_category))
+                if shop_name and main_category and sub_category:
+                    DB.note_shop_name_reuse(title_value, shop_name, main_category, sub_category)
 
                 if not shop_name or not main_category or not sub_category:
                     print("向量数据库未找到相关分类，调用 DealingData 分类写库 Agent 进行分类，msgid：" + str(msgid))
@@ -161,15 +165,20 @@ def get_bank_email(mailaddress, mail_name, account_number=1000, account_ref=""):
                     print("DealingData 分类写库 Agent 返回结果：" )
                     if not agent_result.get("success"):
                         print("调用 DealingData 分类写库 Agent 失败，错误信息：" + str(agent_result.get("error")))
+                        # Reported so that the mail waits and is given up after its tries, not repeated every round.
+                        processor.debit_failed(bank_mail, str(msgid), agent_result.get("error") or "Classification Agent failed",
+                                               transient=bool(agent_result.get("transient")))
                         continue
 
                     parsed_result = agent_result.get("result") or {}
 
                     if not parsed_result.get("dealing_data_write_success"):
                         print("DealingData 分类写库 Agent 未写入账单：")
+                        processor.debit_failed(bank_mail, str(msgid), "Classification Agent did not write the bill")
                         continue
 
                     DB.C_for_DoneList(str(msgid))
+                    processor.debit_written(str(msgid), bank_mail)
                     print(parsed_result)
                     continue
 
@@ -186,6 +195,9 @@ def get_bank_email(mailaddress, mail_name, account_number=1000, account_ref=""):
 
             if result == 100:
                 DB.C_for_DoneList(str(msgid))
+                processor.debit_written(str(msgid), bank_mail)
+            else:
+                processor.debit_failed(bank_mail, str(msgid), DB.last_write_error or result)
 
             print(result)
 
@@ -242,6 +254,8 @@ def get_bank_email_all(mailaddress, mail_name, account_number=1000, account_ref=
                     title_value
                 )
                 print("vector database result, shop_name: " + str(shop_name) + ", main_category: " + str(main_category) + ", sub_category: " + str(sub_category))
+                if shop_name and main_category and sub_category:
+                    DB.note_shop_name_reuse(title_value, shop_name, main_category, sub_category)
 
                 if not shop_name or not main_category or not sub_category:
                     print("vector database missed, call DealingData classification-write Agent, msgid: " + str(msgid))
@@ -260,6 +274,9 @@ def get_bank_email_all(mailaddress, mail_name, account_number=1000, account_ref=
                     if not agent_result.get("success"):
                         stats["failed"] += 1
                         print("DealingData classification-write Agent failed: " + str(agent_result.get("error")))
+                        # Reported so that the mail waits and is given up after its tries, not repeated every import.
+                        processor.debit_failed(bank_mail, str(msgid), agent_result.get("error") or "Classification Agent failed",
+                                               transient=bool(agent_result.get("transient")))
                         continue
 
                     parsed_result = agent_result.get("result") or {}
@@ -267,9 +284,11 @@ def get_bank_email_all(mailaddress, mail_name, account_number=1000, account_ref=
                     if not parsed_result.get("dealing_data_write_success"):
                         stats["failed"] += 1
                         print("DealingData classification-write Agent did not write deal")
+                        processor.debit_failed(bank_mail, str(msgid), "Classification Agent did not write the bill")
                         continue
 
                     DB.C_for_DoneList(str(msgid))
+                    processor.debit_written(str(msgid), bank_mail)
                     stats["completed"] += 1
                     print(parsed_result)
                     continue
@@ -287,9 +306,11 @@ def get_bank_email_all(mailaddress, mail_name, account_number=1000, account_ref=
 
             if result == 100:
                 DB.C_for_DoneList(str(msgid))
+                processor.debit_written(str(msgid), bank_mail)
                 stats["completed"] += 1
             else:
                 stats["failed"] += 1
+                processor.debit_failed(bank_mail, str(msgid), DB.last_write_error or result)
 
             print(result)
 
@@ -469,6 +490,7 @@ def process_recent_ocr_mails(mail_query=OCR_MAIL_QUERY, unprocessed_only=True, *
     )
 
     results = []
+    unreadable = 0
     for msgid in msgid_list:
         if stop_event is not None and stop_event.is_set():
             raise InterruptedError("Full OCR import stopped")
@@ -476,7 +498,19 @@ def process_recent_ocr_mails(mail_query=OCR_MAIL_QUERY, unprocessed_only=True, *
         if reserved_ids and str(msgid) in reserved_ids and DB.R_for_DoneList(str(msgid)):
             result = "skipped_bank"
         else:
-            result = process_ocr_mail(ocr_mail, msgid, **({"mark_empty_done": False} if inbox_scan else {}))
+            try:
+                result = process_ocr_mail(ocr_mail, msgid, **({"mark_empty_done": False} if inbox_scan else {}))
+                unreadable = 0
+            except InterruptedError:
+                raise   # a stop request, not an unreadable mail (InterruptedError is an OSError)
+            except (MailAccessError, imaplib.IMAP4.error, OSError) as error:
+                # One mail that cannot be read now is retried later (process_ocr_mail set its retry time), as the
+                # bank stage does; only several in a row mean the mailbox is unavailable and stop the scan.
+                unreadable += 1
+                if unreadable >= OCR_SCAN_MAX_UNREADABLE:
+                    raise
+                log.warning("OCR mail unreadable for now: %s", type(error).__name__)
+                result = "mail_unreadable"
         results.append({
             "msgid": str(msgid),
             "result": result,
@@ -715,7 +749,7 @@ def _run_selected_full_import(sources, mail_configs, ocr_mail_query, stop_event,
                                                 reserved_ids=reserved_ids, inbox_scan=True)
                 counts = Counter(row["result"] for row in rows)
                 complete = {"created_deal", "non_transaction", "adr_completed", "no_image"}
-                pending = {"needs_review", "unknown_intent", "retry_wait", "retry_exhausted"}
+                pending = {"needs_review", "unknown_intent", "retry_wait", "retry_exhausted", "mail_unreadable"}
                 results[source] = {
                     "total": len(rows), "checked": len(rows),
                     "completed": sum(counts[key] for key in complete),

@@ -1,12 +1,37 @@
 from service_auth import agent_requests as requests
+# From the library itself: the name requests above is the signed wrapper, which only exposes RequestException.
+from requests.exceptions import ConnectionError as AgentUnreachable
 import os
 import re
+
+
+class BankAgentError(requests.RequestException):
+    """A bank Agent call that failed for a reason other than its answer: code says which (model_rate_limited, ...)."""
+
+    def __init__(self, message, code, response=None):
+        super().__init__(message, response=response)
+        self.code = code
+
+
+# A rule the Agent rejected is an answer, not a failed call: those stay plain HTTP errors, which generate_checked
+# reads from the response and feeds back to the model.
+BANK_RULE_REJECTIONS = {"invalid_bank_regex", "invalid_model_json", "invalid_model_schema", "invalid_model_evidence"}
 
 
 def call_bank_agent(base_url: str, operation: str, payload: dict):
     paths = {"generate": "/agent/bank-regex/generate", "process": "/agent/bank-mail/process",
              "notice": "/agent/bank-mail/notice"}
     response = requests.post(base_url.rstrip("/") + paths[operation], json=payload, timeout=180)
+    if not response.ok:
+        try:
+            detail = response.json()
+        except ValueError:
+            detail = None
+        code = detail.get("error_code") if isinstance(detail, dict) else None
+        # Only the machine-readable label is kept; the rest of an error response can quote the mail.
+        if (isinstance(code, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", code)
+                and code not in BANK_RULE_REJECTIONS):
+            raise BankAgentError(f"Agent {paths[operation]} HTTP {response.status_code}; {code}", code, response)
     response.raise_for_status()
     data = response.json()
     if not data.get("success") or not isinstance(data.get("result"), dict):
@@ -424,5 +449,7 @@ def call_agent_dealing_data_classification_api(
             "result": None,
             "raw_result": None,
             "status_code": 500,
-            "error": str(e)
+            "error": str(e),
+            # Not reaching the Agent says nothing about the bill, so the bank-mail loop does not count that try.
+            "transient": isinstance(e, AgentUnreachable),
         }

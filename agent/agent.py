@@ -60,6 +60,34 @@ class FinalAnswerFormatError(RuntimeError):
     public_message = "模型回复格式校验失败，未能生成最终回答。此前已完成的操作仍然有效，请先核对结果，避免重复提交修改请求。"
 
 
+# A release appends stdout to .runtime/logs/agent.out.log, a file users share when they report a problem.
+# By default a step prints its number, tool, argument names, outcome and sizes, never text from mails, receipts,
+# web pages, tool results, thoughts or answers. A developer restores the full output with the environment variable
+# ABK_AGENT_DEBUG_OUTPUT=1; it is not a saved setting (the backend refuses settings it does not know).
+def debug_output():
+    return get_setting("agent.debug_output", False, "ABK_AGENT_DEBUG_OUTPUT")
+
+
+# The step log names the arguments of a tool call; their values stay out of it.
+def argument_names(function, args, kwargs):
+    try:
+        return list(inspect.signature(function).bind_partial(*args, **kwargs).arguments)
+    except (TypeError, ValueError):
+        # An unknown tool, or arguments that do not fit it: positions and the keywords as written.
+        return [f"#{position}" for position in range(1, len(args) + 1)] + list(kwargs)
+
+
+# Outcome and size of a tool result: a failed call adds its exception type, a result object its success flag.
+def observation_summary(observation, status, error_type=None):
+    parts = [f"status={status}"]
+    if error_type:
+        parts.append(f"error={error_type}")
+    if isinstance(observation, dict) and type(observation.get("success")) is bool:
+        parts.append(f"success={observation['success']}")
+    parts.append(f"chars={len(str(observation))}")
+    return " ".join(parts)
+
+
 class ReActAgent:
     # Business entrypoints construct an agent with their own tool whitelist and model.
     # Reads the API key and runtime limits; run_agent_task supplies context separately.
@@ -85,6 +113,7 @@ class ReActAgent:
             agent_activity.finish(activity)
 
     def _react_steps(self, context_manager, system_prompt, skill_prompt, activity):
+        debug = debug_output()
         for step in range(1, self.limits.max_react_steps + 1):
             agent_activity.report(activity, "thinking", step=step)
             prompt_package = prepare_context_prompt(
@@ -97,7 +126,7 @@ class ReActAgent:
             message["model_response"] = {key: response[key] for key in ("finish_reason", "usage")}
 
             thought_match = re.search(r"<thought>(.*?)</thought>", content, re.DOTALL)
-            if thought_match:
+            if thought_match and debug:
                 print(f"\n\nThought: {thought_match.group(1)}")
 
             has_action = re.search(r"</?action\b", content, re.IGNORECASE) is not None
@@ -126,17 +155,26 @@ class ReActAgent:
                 print(f"Action 解析失败: {str(e)}")
                 raise
 
-            arg_parts = [repr(a) for a in args] + [f"{k}={repr(v)}" for k, v in kwargs.items()]
-            print(f"\n\nAction: {tool_name}({', '.join(arg_parts)})")
+            if debug:
+                arg_parts = [repr(a) for a in args] + [f"{k}={repr(v)}" for k, v in kwargs.items()]
+                print(f"\n\nAction: {tool_name}({', '.join(arg_parts)})")
+            else:
+                names = argument_names(self.tools.get(tool_name), args, kwargs)
+                print(f"\n\nStep {step} action: {tool_name}({', '.join(names)})")
             agent_activity.report(activity, "tool", step=step, tool=tool_name)
             tool_call = context_manager.begin_tool(message, tool_name, args, kwargs)
             status = "completed"
+            error_type = None
             try:
                 observation = self.tools[tool_name](*args, **kwargs)
             except Exception as e:
                 observation = f"工具执行错误：{str(e)}"
                 status = "failed"
-            print(f"\n\nObservation: {observation}")
+                error_type = type(e).__name__
+            if debug:
+                print(f"\n\nObservation: {observation}")
+            else:
+                print(f"\n\nStep {step} observation: {observation_summary(observation, status, error_type)}")
             context_manager.finish_tool(tool_call, observation, status)
             if tool_name == "publish_agent_insight" and isinstance(observation, dict) and observation.get("success"):
                 insight = observation["result"]["insight"]
@@ -413,7 +451,8 @@ def run_agent_task(agent, user_input: str, AFName: str = None, U_or_A: bool = Tr
                 )
                 with profile_context(manager, agent), visualization_context(visualization, manager), insight_context(manager):
                     answer = agent.run_react(manager, system, skill_prompt)
-                if manager.context["call_state"]["status"] == "waiting_reply":
+                waiting = manager.context["call_state"]["status"] == "waiting_reply"
+                if waiting:
                     manager.context["call_state"]["resume_format"] = "structured" if visualization else "text"
                     manager.save()
                     save_waiting_reply(manager)
@@ -424,7 +463,9 @@ def run_agent_task(agent, user_input: str, AFName: str = None, U_or_A: bool = Tr
                 if history_id is not None:
                     extra = {"canvas": visualization.result.canvas.model_dump(),
                              "request_id": visualization.result.request_id} if visualization is not None else {}
-                    history.finish_turn(history_id, "completed", visible_message(
+                    # The history says when a turn ended on a question, so the chat panel can show that
+                    # the next message answers it; the reply's own turn settles it to completed.
+                    history.finish_turn(history_id, "waiting_reply" if waiting else "completed", visible_message(
                         manager.context["messages"][-1], answer, **extra,
                     ))
             except BaseException as error:
@@ -536,6 +577,8 @@ def _usage(response):
 
 # One AgentLog row ("OCRVision") per vision-model call; source_id ("ocr:<msgid>:<n>") counts distinct images.
 def OCR_qianwenVL(img_base64: str, prompt: str, source_id: str | None = None):
+    # Read the switch before the model call, so a malformed setting cannot discard a finished OCR result.
+    debug = debug_output()
     log = LD.start_agent_log("OCRVision")
     dashscope.api_key = ReActAgent.get_api_key()
     model = resolve_task_model("ocr")
@@ -572,7 +615,7 @@ def OCR_qianwenVL(img_base64: str, prompt: str, source_id: str | None = None):
 
     if response.status_code == 200:
         text = response.output.choices[0].message.content[0]["text"]
-        print(f"OCR 结果：{text}")
+        print(f"OCR 结果：{text}" if debug else f"OCR 结果：chars={len(text)}")
         LD.finish_agent_log(log, llm_output=_log_summary(
             source_id=source_id, model=model, status="ok", text_chars=len(text),
             upload_bytes=image_info["upload_bytes"], **_usage(response)), results=1)
@@ -637,7 +680,7 @@ def qwenMax(project_directory:str, prompt: str, *, session_id=None, context_dir=
                                       chart_skill, INSIGHT_GUIDANCE, PLAN_GUIDANCE,
                                       AUTOMATION_TOOL_GUIDANCE, skill_prompt])))
 
-    print(f"\n\n✅ Final Answer：{final_answer}")
+    print(f"\n\n✅ Final Answer：{final_answer}" if debug_output() else f"\n\n✅ Final Answer：chars={len(final_answer)}")
     return visualization.result.model_dump() if visualization is not None else final_answer
 
 def generate_automation_task_title(prompt: str) -> str:

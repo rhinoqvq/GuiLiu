@@ -13,9 +13,9 @@ from bs4 import BeautifulSoup
 from filelock import FileLock
 
 import assets
-from api_requset import call_bank_agent
+from api_requset import AgentUnreachable, call_bank_agent
 from bank_mail_fields import normalize_fields
-from bank_regex_regression import MAX_GENERATIONS, cached_examples, generate_checked
+from bank_regex_regression import MAX_GENERATIONS, _transient, cached_examples, generate_checked
 from mail_ids import with_aliases
 from zhenze import BankMailRules, atomic_json, is_cash_withdrawal
 
@@ -104,6 +104,9 @@ GMAIL_API_ID = re.compile(r"[0-9a-f]{12,20}")
 TWIN_WINDOW = timedelta(minutes=3)
 # A receipt's printed time and the bank's debit time for one purchase are minutes apart at most.
 RECEIPT_WINDOW = timedelta(minutes=10)
+# One mail is tried this many times, an hour apart, before it is left to the user.
+MAX_ATTEMPTS = 3
+RETRY_SECONDS = 3600
 
 
 def mail_connection(msgid):
@@ -140,10 +143,26 @@ class BankMailProcessor:
     def eligible(self, msgid):
         if not self.db.R_for_DoneList(msgid):
             return False
-        # The same mail handled under its other Gmail ID (e.g. sent for review) keeps that outcome.
         state = self._state()
+        own = state.get(msgid, {})
+        if own.get("notice") == "owed" or self._unreported(own):
+            # Handling has ended; the mail comes back only so that the user can be told.
+            return own.get("retry_at", 0) <= time.time()
+        # The same mail handled under its other Gmail ID (e.g. sent for review) keeps that outcome.
         record = next((state[i] for i in with_aliases(msgid) if i in state), {})
-        return record.get("status") != "review" and record.get("attempts", 0) < 3 and record.get("retry_at", 0) <= time.time()
+        return record.get("status") != "review" and record.get("attempts", 0) < MAX_ATTEMPTS and record.get("retry_at", 0) <= time.time()
+
+    @staticmethod
+    def _unreported(record):
+        # Every try is used, nothing was posted and nothing was said: the caller of a debit failed without reporting,
+        # the app stopped during the last try, or an earlier version left the mail there. The user is still owed
+        # the notice.
+        return (record.get("attempts", 0) >= MAX_ATTEMPTS and record.get("status") in {"debit", "retry"}
+                and "notice" not in record)
+
+    @staticmethod
+    def _stalled_notice():
+        return "银行邮件待确认", f"自动处理连续 {MAX_ATTEMPTS} 次失败，已停止重试，这封邮件没有记账。请核对后手动处理。"
 
     def _call(self, operation, payload):
         return self.agent_call(self.agent_url, operation, payload)
@@ -253,7 +272,9 @@ class BankMailProcessor:
                         return {"DealingNumber": number, "merged": False}
                     before = assets.read_dealing(conn, number)
                     conn.execute("UPDATE DealingData SET AccountNumber=? WHERE DealingNumber=?", (self.account_number, number))
-                    sync = assets.apply_dealing_change(conn, before, assets.read_dealing(conn, number), key)
+                    # The bank has charged the card: over its credit limit the bill keeps the account and stays
+                    # unlinked instead of the whole merge being refused.
+                    sync = assets.apply_dealing_change(conn, before, assets.read_dealing(conn, number), key, automatic=True)
                     return {"DealingNumber": number, "merged": True, "balance_sync": sync}
 
                 source = {"msgid": msgid, "dealing_number": number, "amount": str(fields["amount"]), "currency": code,
@@ -285,6 +306,109 @@ class BankMailProcessor:
         record.update(status="ignored" if action == "ignore" else action, retry_at=0)
         self._update(mail["msgid"], record)
 
+    def _give_up(self, gmail, msgid, record, data, title, text):
+        """Automatic handling of this mail has ended with nothing posted, so the user is asked once to look at it.
+        The mail stays out of DoneList. What to say is saved first: a notice that cannot be published now stays
+        owed, and process() tries only the notice again after the wait."""
+        if record.get("error"):
+            text += "\n最后一次错误：" + record["error"][:200]
+        record.update(status="review", notice="owed", notice_title=title, notice_text=text)
+        self._tell(gmail, msgid, record, data)
+
+    def _tell(self, gmail, msgid, record, data=None):
+        """Publish the owed notice. Never raises: the notice of one mail must not stop the others."""
+        record["retry_at"] = time.time() + RETRY_SECONDS
+        try:
+            self._update(msgid, record)
+            mail = self._lenient_mail(msgid, gmail.get_mail_data(msgid) if data is None else data)
+            told = self._notice(mail, {"title": record["notice_title"],
+                                       "content": self._named(mail) + "：" + record["notice_text"]}, True) or {}
+            if told.get("skipped"):
+                # The ledger already has this mail (a write whose answer was lost): nothing to ask, and it is done.
+                self._done(msgid)
+                record.update(status="already_recorded")
+            record.update(notice="skipped" if told.get("skipped") else "sent", retry_at=0)
+            self._update(msgid, record)
+        except Exception as error:
+            print(f"Bank mail notice deferred {msgid}: {type(error).__name__}: {error}")
+
+    def _lenient_mail(self, msgid, data):
+        # Lenient where _process is strict: an odd sender, subject or body may be why handling ended.
+        body = data.get("body_text") or BeautifulSoup(data.get("body_html") or "", "html.parser").get_text("\n")
+        return {"bank_name": self.rules.bank_name, "msgid": msgid,
+                "sender": str(data.get("from") or self.sender)[:300],
+                "subject": str(data.get("subject") or "")[:2000],
+                "body": body.strip()[:200000] or "（正文为空）",
+                "received_at": str(data.get("date") or "")[:100]}
+
+    @staticmethod
+    def _named(mail):
+        received = str(mail.get("received_at") or "")[:100]
+        return "邮件「" + str(mail.get("subject") or "")[:200] + "」" + ("（" + received + "）" if received else "")
+
+    @staticmethod
+    def _debit_text(fields):
+        return "（商家：{merchant}，金额：{amount} {currency}，时间：{time}）".format(
+            **{key: fields.get(key, "") for key in ("merchant", "amount", "currency", "time")}) if fields else ""
+
+    @classmethod
+    def _debit_notice(cls, record):
+        debit = cls._debit_text(record.get("fields") or {})
+        return "银行扣款待确认", (f"已识别为一笔扣款{debit}，但分类或写入账本连续 {MAX_ATTEMPTS} 次失败，"
+                                 "已停止自动重试，这笔扣款没有记账。请核对后手动记录。")
+
+    def _over_limit(self, msgid):
+        # The write result kept with the bill's operation says why a bill is not linked to its account's balance.
+        with closing(sqlite3.connect(self.db.DBname, timeout=10)) as conn:
+            return conn.execute(
+                """SELECT 1 FROM DealingData d JOIN AssetOperation o ON json_valid(o.ResultJSON)
+                   AND json_extract(o.ResultJSON, '$.DealingNumber') = d.DealingNumber
+                   AND json_extract(o.ResultJSON, '$.balance_sync.reason') = 'credit_limit_exceeded'
+                   WHERE d.msgid = ? LIMIT 1""", (msgid,)).fetchone() is not None
+
+    def _warn_over_limit(self, mail, fields):
+        """The bill is in the ledger, but the card's credit limit kept it out of the account's debt, and nothing
+        else shows that: the user is told. Best effort, since the bill itself is safe either way."""
+        try:
+            self._call("notice", {
+                **mail, "title": "信用卡消费未计入欠款", "needs_confirmation": True,
+                "content": self._named(mail) + "：这笔扣款" + self._debit_text(fields or {}) + "已记入账本，"
+                           "但超出该账户的信用额度，没有计入欠款。请先调整信用额度，再用余额校准更正该账户的欠款。"})
+        except Exception as error:
+            print(f"Bank mail over-limit notice skipped {mail['msgid']}: {type(error).__name__}: {error}")
+
+    def debit_written(self, msgid, gmail=None):
+        """The debit process() handed out is in the ledger; only now is the retry state of the mail cleared. With
+        the mailbox given, a bill the credit limit kept out of the balance is reported to the user."""
+        record = self._state().get(msgid, {})
+        fields = record.get("fields")
+        record.update(attempts=0, retry_at=0, status="debit")
+        record.pop("fields", None)
+        record.pop("error", None)
+        self._update(msgid, record)
+        if gmail is None:
+            return
+        try:
+            if self._over_limit(msgid):
+                self._warn_over_limit(self._lenient_mail(msgid, gmail.get_mail_data(msgid)), fields)
+        except Exception as error:
+            print(f"Bank mail over-limit check skipped {msgid}: {type(error).__name__}: {error}")
+
+    def debit_failed(self, gmail, msgid, error, transient=False):
+        """The debit process() handed out could not be classified or written. process() counted this try and set
+        the wait before handing it out, so the mail comes back after the wait, MAX_ATTEMPTS times at most; then
+        the user is asked to record it. Not reaching the Agent (transient) says nothing about the mail and cost
+        nothing: it is not counted and the mail is tried again next round, as soon as the Agent is up."""
+        record = self._state().get(msgid, {})
+        if transient:
+            record["attempts"] = max(0, record.get("attempts", 0) - 1)
+            record["retry_at"] = 0
+        record.update(status="retry", error=str(error)[:500])
+        self._update(msgid, record)
+        print(f"Bank mail debit deferred {msgid}: {str(error)[:200]}")
+        if record.get("attempts", 0) >= MAX_ATTEMPTS:
+            self._give_up(gmail, msgid, record, None, *self._debit_notice(record))
+
     def process(self, gmail, msgid):
         # Daily and full workflows already share a DB lock; also protect direct calls.
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -299,18 +423,40 @@ class BankMailProcessor:
                 if self.account_ref not in mail_text(data):
                     return None
             record = self._state().get(msgid, {})
-            record.update(attempts=record.get("attempts", 0) + 1, retry_at=time.time() + 3600)
+            if record.get("notice") == "owed":
+                self._tell(gmail, msgid, record, data)
+                return None
+            if self._unreported(record):
+                notice = self._debit_notice(record) if record.get("status") == "debit" else self._stalled_notice()
+                self._give_up(gmail, msgid, record, data, *notice)
+                return None
+            record.update(attempts=record.get("attempts", 0) + 1, retry_at=time.time() + RETRY_SECONDS)
             self._update(msgid, record)
+            generations = record.get("regex_generations", 0)
             try:
                 return self._process(gmail, msgid, record, data)
             except Exception as error:
                 record.pop("proposal", None)
+                if _transient(error):
+                    # The model service or the Agent was unavailable, which says nothing about this mail: neither
+                    # this try nor the rule generation reserved for the failed call is counted, so an outage of any
+                    # length cannot end the mail's automatic handling. A busy model is left alone for the wait; an
+                    # Agent that could not be reached at all (still starting) costs nothing to ask again next round.
+                    record["attempts"] = max(0, record.get("attempts", 0) - 1)
+                    if record.get("regex_generations", 0) > generations:
+                        record["regex_generations"] -= 1
+                    if isinstance(error, AgentUnreachable):
+                        record["retry_at"] = 0
                 exhausted = record.get("regex_generations", 0) >= MAX_GENERATIONS
                 record.update(error=str(error)[:500], status="review" if exhausted else "retry")
-                if exhausted:
-                    record["retry_at"] = 0
                 self._update(msgid, record)
                 print(f"Bank mail deferred {msgid}: {type(error).__name__}: {error}")
+                if exhausted:
+                    self._give_up(gmail, msgid, record, data, "银行邮件待确认",
+                                  f"尝试 {MAX_GENERATIONS} 次后仍无法识别这种邮件的格式，已停止自动处理，"
+                                  "这封邮件没有记账。请核对后手动处理。")
+                elif record["attempts"] >= MAX_ATTEMPTS:
+                    self._give_up(gmail, msgid, record, data, *self._stalled_notice())
                 return None
 
     def _process(self, gmail, msgid, record, data=None):
@@ -397,8 +543,12 @@ class BankMailProcessor:
                 self._update(msgid, record)
                 print(f"Bank mail {msgid}: debit belongs to receipt bill #{receipt['DealingNumber']}"
                       + (" (account added)" if receipt.get("merged") else ""))
+                if (receipt.get("balance_sync") or {}).get("reason") == "credit_limit_exceeded":
+                    self._warn_over_limit(mail, fields)
                 return None
-            record.update(status="debit", retry_at=0, attempts=0)
+            # The caller classifies and writes the bill, then reports debit_written or debit_failed. The try counted
+            # in process() and its wait stand until then, so a failure there cannot repeat every round.
+            record.update(status="debit", fields=fields)
             self._update(msgid, record)
             return {"text": body, "fields": fields, "bank_name": self.rules.bank_name}
         with closing(sqlite3.connect(self.db.DBname)) as conn:

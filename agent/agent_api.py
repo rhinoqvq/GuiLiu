@@ -3,6 +3,7 @@ from runtime_settings import configure_utf8
 configure_utf8()
 
 from fastapi import FastAPI, Depends, HTTPException, Security,status,File,UploadFile,Form,Query, Header, Body
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.concurrency import run_in_threadpool
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -30,9 +31,9 @@ from typing import Any, Literal
 from visualization_models import ChatTurnResult
 from visualization_context import read_visualization_history
 from chat_history import ChatHistoryStore, ChatSessionDeletedError, validate_session_id
-from context_manager import ContextBusyError
+from context_manager import ContextBusyError, context_lock
 import agent_activity
-from automation import reply_to_insight
+from automation import reply_to_insight, reply_from_chat
 from runtime_settings import get_setting, get_language, prompt_language
 from uuid import uuid4
 from pydantic import BaseModel
@@ -210,6 +211,14 @@ class user_Response_structure(BaseModel):
     error: str | None = None
     session_id: str | None = None
 
+# The /agent/user query parameters as a JSON body, for messages too long for a request line.
+class user_request_structure(BaseModel):
+    prompt: str
+    session_id: str | None = None
+    response_format: Literal["text", "structured"] = "text"
+    user_message: str | None = None
+    language: Literal["zh", "ja", "en"] | None = None
+
 class categor_request_structure(BaseModel):
     prompt:str
     row_data:str
@@ -239,12 +248,15 @@ async def lifespan(app):
     app.state.stopping = False
     history = ChatHistoryStore()
     history.recover_interrupted()
+    history.recover_interrupted_contexts()
     history.import_existing()
     app.state.chat_history = history
     store = AutomationStore()
     store.initialize()
-    store.recover_replies()
+    store.recover_replies(history.root)
     runtime = AutomationRuntime(store)
+    # start() does this too, but it is skipped while automation is disabled or initialization is unfinished.
+    runtime.recover_interrupted()
     app.state.automation_store = store
     app.state.automation_runtime = runtime
     app.state.automation_requested = get_setting("automation.enabled", True, "ABK_AUTOMATION_ENABLED")
@@ -368,8 +380,9 @@ def bank_mail_process(req: BankAccountingRequest):
     try:
         return {"success": True, "result": process_bank_accounting(req), "error": None}
     except Exception as error:
+        # The code lets the backend tell a busy or unreachable model, which it waits out, from a failure of this mail.
         return JSONResponse(status_code=502, content={"success": False, "result": None,
-                            "error": type(error).__name__ + ": bank mail processing failed"})
+                            "error": type(error).__name__ + ": bank mail processing failed", **bank_model_error(error)})
 
 
 @app.post("/agent/bank-mail/notice", tags=["bank-mail"])
@@ -572,10 +585,18 @@ async def OCR_request(
         )
 
 # 用户请求的接口
+# The fields come as query parameters or as a JSON body. A long message fits only in a body: the request
+# line is limited to 16 KiB by uvicorn and by the Node proxy. A body, when sent, replaces the query fields.
 @app.post("/agent/user",response_model=user_Response_structure,status_code=status.HTTP_200_OK)
-def user_request(prompt:str, session_id: str | None = None,
+def user_request(prompt: str | None = None, session_id: str | None = None,
                  response_format: Literal["text", "structured"] = "text", user_message: str | None = None,
-                 language: Literal["zh", "ja", "en"] | None = None):
+                 language: Literal["zh", "ja", "en"] | None = None, body: user_request_structure | None = None):
+    if body is not None:
+        prompt, session_id, response_format = body.prompt, body.session_id, body.response_format
+        user_message, language = body.user_message, body.language
+    if prompt is None:
+        # The answer the required query parameter gave before a body was accepted.
+        raise RequestValidationError([{"type": "missing", "loc": ("query", "prompt"), "msg": "Field required", "input": None}])
     session_id = session_id or uuid4().hex
     try:
         validate_session_id(session_id)
@@ -588,12 +609,21 @@ def user_request(prompt:str, session_id: str | None = None,
     except sqlite3.Error as error:
         raise HTTPException(status_code=503, detail="Chat history storage unavailable") from error
     try:
-        results = qwenMax('.', prompt, session_id=session_id, response_format=response_format, user_message=user_message)
+        # One lock covers the check and the turn: a message typed while the conversation waits on the
+        # Agent's question answers that question; any other message starts an ordinary turn.
+        # select_prompt_language reads only the query string, so a language sent in the body is set here.
+        with prompt_language(language), context_lock(store.root / f"session_{session_id}.md"):
+            results = reply_from_chat(getattr(app.state, "automation_store", None) or AutomationStore(), session_id,
+                                      store.root, prompt=prompt, response_format=response_format, user_message=user_message)
+            if results is None:
+                results = qwenMax('.', prompt, session_id=session_id, response_format=response_format, user_message=user_message)
     except FinalAnswerFormatError as error:
         return JSONResponse(status_code=502, content={
             "success": False, "result": None, "status_code": 502,
             "error": error.public_message, "session_id": session_id,
         })
+    except AutomationError as error:
+        raise HTTPException(status_code=error.status, detail=str(error)) from error
     except ContextBusyError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except ChatSessionDeletedError as error:

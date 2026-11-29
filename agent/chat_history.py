@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from context_manager import ContextBusyError, context_lock, load_context
+from context_manager import ContextBusyError, ContextManager, context_lock, load_context
 from visualization_models import ChatTurnResult
 from agent_database import initialize_agent_database
 
@@ -127,10 +127,13 @@ class ChatHistoryStore:
         validate_session_id(session_id)
         user = visible_message(user_record, content)
         with self.transaction() as db:
+            # Only the latest turn can wait on a question; a new turn is the reply that answers it.
+            db.execute("UPDATE ChatTurn SET status='completed' WHERE session_id=? AND status='waiting_reply'",
+                       (session_id,))
             return self._insert(db, session_id, turn_id, user, "running")
 
     def finish_turn(self, history_id, status, assistant=None):
-        if status not in {"completed", "failed", "cancelled", "limit_reached", "interrupted"}:
+        if status not in {"completed", "waiting_reply", "failed", "cancelled", "limit_reached", "interrupted"}:
             raise ValueError("Invalid history status")
         with self.transaction() as db:
             row = db.execute("SELECT session_id,status FROM ChatTurn WHERE history_id=?", (history_id,)).fetchone()
@@ -147,6 +150,23 @@ class ChatHistoryStore:
         """Called once at service startup; never replay a model or a tool."""
         with self.transaction() as db:
             return db.execute("UPDATE ChatTurn SET status='interrupted' WHERE status='running'").rowcount
+
+    def recover_interrupted_contexts(self):
+        """Called once at service startup, with recover_interrupted. A turn the service died in also left its
+        working context unfinished, and start_turn refuses every later message until that is settled."""
+        recovered, errors = [], []
+        # Like import_existing, only live conversations: nested test contexts and snapshots are not.
+        for path in sorted(self.root.glob("session_*.md")):
+            try:
+                with context_lock(path):
+                    if ContextManager(load_context(path), path=path).settle_interrupted():
+                        recovered.append(path.name)
+                        log.warning("Settled interrupted chat context %s; no tool was replayed", path.name)
+            # Whatever is wrong with one file, the service must still start; that conversation stays as it is.
+            except Exception as error:
+                errors.append(path.name)
+                log.warning("Could not recover chat context %s: %s", path.name, type(error).__name__)
+        return {"recovered_files": recovered, "failed_files": errors}
 
     def ensure_active(self, session_id):
         validate_session_id(session_id)
@@ -299,7 +319,8 @@ class ChatHistoryStore:
         for path in sorted(self.root.glob("session_*.md")):
             try:
                 imported += self.import_context(path)
-            except (ValueError, OSError) as error:
+            except Exception as error:
+                # Any damage in one file (a wrong type as much as bad JSON) costs that file only, never the startup.
                 errors.append(path.name)
                 log.warning("Could not import chat history %s: %s", path.name, type(error).__name__)
         return {"imported_turns": imported, "failed_files": errors}

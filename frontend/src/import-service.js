@@ -1,10 +1,22 @@
 import { createImportState, validateImportFile, validateJob, validateRows, processingImport, editableImport,
   planImportBatches, importOperationKey, correctionValues, canEditImportRow, presetTemplate, parseImportPreset,
-  defaultImportFilter, IMPORT_SHOWN_STEP } from './import-model.js';
+  defaultImportFilter, rowStatus, IMPORT_SHOWN_STEP } from './import-model.js';
 import { accountCurrency } from './assets-model.js';
 const IMPORT_ROWS_PAGE = 500;
 
-export function createImportService({ api, state, source, changed = () => {}, afterCommit = async () => {},
+// What one commit did to the rows it sent, read back from the refreshed rows: the page's notice and the toast use it.
+export function importSummary(s, chosen) {
+  const summary = { count: 0, failed: 0, skipped: 0 };
+  for (const choice of chosen) {
+    const status = rowStatus(s.rowCache.get(choice.row_id) || {});
+    if (choice.action !== 'import') summary.skipped++;
+    else if (status === 'imported') summary.count++;
+    else summary.failed++;
+  }
+  return summary;
+}
+
+export function createImportService({ api, state, source, changed = () => {}, afterCommit = async () => {}, onImported = () => {},
   storage = globalThis.sessionStorage, preferences = globalThis.localStorage, visible = () => !globalThis.document?.hidden,
   uuid = importOperationKey, schedule = setTimeout, unschedule = clearTimeout }) {
   let timer = null, statusFlight = null, setupFlight = null, rowEpoch = 0;
@@ -255,31 +267,56 @@ export function createImportService({ api, state, source, changed = () => {}, af
     try { choices = retry ? null : planImportBatches(s); }
     catch (error) { s.error = message(error); paint(s); return false; }
     if (retry && !s.pendingCommit) return false;
+    const chosen = retry ? [...s.pendingCommit.body.rows] : choices.flat();
     s.busy = 'committing'; s.error = ''; s.notice = ''; s.confirming = false; s.conflict = false; paint(s);
+    // The outcome is announced once per commit, so the user hears about it even when the notice line is off screen.
+    const announce = () => {
+      const summary = importSummary(s, chosen);
+      if (summary.count + summary.failed === 0) return;
+      // A failed ledger refresh keeps its line; the toast still tells what was imported.
+      if (s.notice !== 'refreshFailed') { s.notice = summary.failed ? 'importedRowsPartial' : 'importedRows'; s.noticeVars = summary; }
+      onImported(summary);
+    };
     try {
-      if (retry) return await sendPending(s);
+      if (retry) {
+        const done = await sendPending(s);
+        if (done && live(s)) announce();
+        return done;
+      }
       for (let index = 0; index < choices.length; index++) {
         if (!live(s)) return false;
         s.pendingCommit = { id: s.job.import_id, key: uuid(), body: { revision: s.job.revision, rows: choices[index] } };
         if (!await sendPending(s)) return false;
         if (s.conflict || !editableImport(s.job) && index + 1 < choices.length) return false;
       }
+      announce();
       return true;
     } catch (error) { if (live(s)) s.error = message(error); return false; }
     finally { if (live(s)) { s.busy = ''; paint(s); arm(8000); } }
   }
-  function newFile(file) {
-    const s = ensureScope();
-    if (s.busy || s.pendingCommit || s.editor) return false;
-    const error = validateImportFile(file);
-    if (error) { s.error = error; paint(s); return false; }
+  // Back to the first step: nothing of the current preview stays on the page or in the tab cache, so a reload
+  // does not resume it. The backend keeps the finished task; the rows it wrote are in the ledger.
+  function clearPreview(s, file = null) {
     unschedule(timer); timer = null; rowEpoch++;
     for (const read of reads) read.abort();
     s.job = null; s.resumeId = ''; s.file = file; s.rows = []; s.rowCache.clear(); s.rowsRevision = null;
     s.choices.clear(); s.distinct.clear(); s.externalIncome.clear(); s.confirming = false; s.error = ''; s.notice = ''; s.conflict = false;
     s.rowsLoading = false; s.nextOffset = null; s.total = 0; s.pollingError = ''; s.expanded.clear();
     s.mappingFor = ''; s.filter = ''; s.query = ''; s.completedBatches = 0; resetReview(s);
-    persist(s); paint(s); return true;
+    persist(s); paint(s);
+  }
+  function newFile(file) {
+    const s = ensureScope();
+    if (s.busy || s.pendingCommit || s.editor) return false;
+    const error = validateImportFile(file);
+    if (error) { s.error = error; paint(s); return false; }
+    clearPreview(s, file); return true;
+  }
+  // "Done": the user has finished with this file, whatever is still unticked.
+  function finish() {
+    const s = ensureScope();
+    if (s.busy || s.pendingCommit || s.editor || !s.job) return false;
+    clearPreview(s); return true;
   }
   // Read the same file again into another account (the preview said its rows were imported there before).
   async function switchAccount(number) {
@@ -302,5 +339,5 @@ export function createImportService({ api, state, source, changed = () => {}, af
     if (!timer && !statusFlight && (s.job || s.resumeId)) arm(200);
   }
   function dispose() { unschedule(timer); for (const read of reads) read.abort(); reads.clear(); }
-  return { ensureScope, setup, poll, loadRows, upload, selectPreset, savePreset, saveEditor, commit, newFile, syncActive, dispose, switchAccount };
+  return { ensureScope, setup, poll, loadRows, upload, selectPreset, savePreset, saveEditor, commit, newFile, finish, syncActive, dispose, switchAccount };
 }

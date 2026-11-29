@@ -262,7 +262,7 @@ const agentInformation = createAgentInformationController({ state, api, context:
 const plansController = createPlansController({ state, api, context: currentContext,
   afterAssetsWrite: () => assetController.afterWrite(),
   changed: () => pageChartMotion.sync(state.route, document.querySelector('#main-view')) });
-const importController = createImportController({ state, api, context: currentContext,
+const importController = createImportController({ state, api, context: currentContext, notify,
   source: () => normalizeServiceBase(api.settings().backendPath, DEFAULT_SETTINGS.backendPath),
   openIncome: (id, normalized) => assetController.openIncome(id, normalized),
   afterCommit: async () => {
@@ -350,10 +350,17 @@ function contextDealsForRange(range) {
   });
 }
 
+// The date the period presets are worked out from. It stands still while a row is being edited, so that midnight
+// cannot take the row out from under its editor; the next list after the save or cancel uses the new day.
+let transactionsNow = new Date();
+
 function filteredDeals() {
   const index = memo('transactionIndex', [state.deals, state.rates], () => transactionIndex(state.deals, state.rates));
-  return memo('filteredDeals', [index, ...Object.values(state.transactionFilters), ...Object.values(state.transactionSort)],
-    () => filterTransactions(index, state.transactionFilters, state.transactionSort));
+  // The period presets are worked out from today, so the list is worked out again when the date changes.
+  if (!state.dealDrafts?.size) transactionsNow = new Date();
+  const now = transactionsNow;
+  return memo('filteredDeals', [index, ...Object.values(state.transactionFilters), ...Object.values(state.transactionSort), dateInputValue(now)],
+    () => filterTransactions(index, state.transactionFilters, state.transactionSort, now));
 }
 
 function reviewGroups() {
@@ -926,9 +933,25 @@ function refreshOverviewDay() {
   if (trendChanged || calendarChanged) pageChartMotion.sync(state.route, main);
 }
 
+// The day the transactions page was last known to be drawn for. A page left open over midnight still shows
+// "this month" and the other period presets as they were the day before, so it is drawn again for the new day.
+let transactionsDay = dateInputValue(new Date());
+
+function refreshTransactionsDay() {
+  const today = dateInputValue(new Date());
+  if (today === transactionsDay) return;
+  // Any other page works the list out afresh when the transactions page is opened.
+  if (state.route !== 'transactions') { transactionsDay = today; return; }
+  // A hidden page waits until it is shown, and a row being edited keeps its place until it is saved or cancelled.
+  if (document.hidden || state.dealDrafts.size) return;
+  transactionsDay = today;
+  renderMain();
+}
+
 function scheduleAutoSync() {
   window.setTimeout(async () => {
     refreshOverviewDay();
+    refreshTransactionsDay();
     if (!document.hidden) void agentHealth.check();
     if (!document.hidden && !activeTextEntry()) {
       await Promise.allSettled([refreshDeals({ render: true }), assetController.poll()]);
@@ -1587,7 +1610,7 @@ document.addEventListener("click", async (event) => {
   const question = target.closest('[data-agent-question]');
   if (question) {
     const message = agentQuestions(state.settings.language)[Number(question.dataset.agentQuestion)];
-    if (message && !state.agentLoading) await sendAgentMessage(message);
+    if (message && !state.agentLoading && !state.agentHistory?.remoteWaiting) await sendAgentMessage(message);
     return;
   }
   const retry = target.closest("[data-retry-message]");
@@ -2674,6 +2697,7 @@ window.addEventListener("hashchange", async () => {
 
 window.addEventListener("visibilitychange", () => {
   refreshOverviewDay();
+  refreshTransactionsDay();
   if (document.hidden) agentChat.sessions.setVisible(false);
   else scrollDock.sync();
   if (!document.hidden) refreshDeals({ render: true });

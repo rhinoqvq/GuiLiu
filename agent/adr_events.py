@@ -49,7 +49,10 @@ class ADREvidenceWorker:
                 continue
             try:
                 result = run_new_evidence_adr(evidence_id, dry_run=False)
-                log.info("ADR new evidence id=%s result=%s", evidence_id, result)
+                # The result holds item lines and the model's reasons; the log keeps the outcome only.
+                outcome = result if isinstance(result, dict) else {}
+                log.info("ADR new evidence id=%s status=%s bill=%s items=%s", evidence_id, outcome.get("status"),
+                         outcome.get("DealingNumber"), len(outcome.get("items") or []))
             except Exception:
                 log.exception("ADR new evidence failed id=%s; no automatic replay", evidence_id)
             finally:

@@ -29,3 +29,12 @@ export function configuredReceiptEmail(status) {
   if (status?.ocr_source?.configured !== true) return '';
   try { return receiptEmail(status.ocr_source.email); } catch { return ''; }
 }
+
+// The backend counts mail from the sender when it saves it. Zero usually means a typo, so the page says so while that
+// address is still in the field; null (mailbox unreadable at the time) says nothing. Saving is never blocked.
+export function receiptSenderUnseen(status, draft) {
+  const email = configuredReceiptEmail(status);
+  let typed = '';
+  try { typed = receiptEmail(draft); } catch { return false; }
+  return Boolean(email) && status.ocr_source.mails === 0 && typed === email;
+}
