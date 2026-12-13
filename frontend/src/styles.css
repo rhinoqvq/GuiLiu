@@ -4023,6 +4023,8 @@ button.category-tag:hover:not(.is-editing) {
 .runtime-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px; padding: 16px 0 0; }
 .runtime-feedback { flex: 1 1 240px; color: var(--ink-soft); font: 400 13px/1.8 var(--font-ui); }
 .runtime-feedback p { margin: 0; }
+/* The MCP command is a placeholder the user copies into an AI client; it may wrap anywhere on a narrow screen. */
+.external-access-settings code { color: var(--ink-soft); font: 400 12px/1.7 var(--font-numeric); overflow-wrap: anywhere; }
 
 /* Settings as cards: each group sits on a soft surface with its title inside, and rows are told apart by spacing
    instead of rules, so the page reads as a few blocks rather than a stack of lines. */

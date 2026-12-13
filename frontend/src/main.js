@@ -1,5 +1,6 @@
 import { ApiClient } from "./api.js";
 import { createRuntimeSettingsController } from './runtime-settings-controller.js';
+import { createExternalAccessController } from './external-access-controller.js';
 import { createMailboxSettingsController, watchGmailAuthorization, watchMailboxJob } from './mailbox-settings.js';
 import { createUpdateController } from './update-settings.js';
 import { pageTitle } from './build-info.js';
@@ -225,11 +226,13 @@ const userProfile = createUserProfileController({ state, api, context: currentCo
 const systemShutdown = createSystemShutdownController({ state, api, context: currentContext,
   source: () => normalizeServiceBase(state.settings.backendPath, DEFAULT_SETTINGS.backendPath), beforeExit: saveState,
   blocked: () => {
-    if (state.settingsSaving || state.runtimeSettings?.saving) return 'busy';
+    if (state.settingsSaving || state.runtimeSettings?.saving || state.externalAccess?.saving) return 'busy';
     const form = document.querySelector('[data-settings-form]');
     return state.dealDrafts.size || form && settingsFormDirty(form, state) ? 'dirty' : '';
   } });
 const runtimeSettings = createRuntimeSettingsController({ state, api, context: currentContext,
+  source: () => normalizeServiceBase(state.settings.backendPath, DEFAULT_SETTINGS.backendPath) });
+const externalAccess = createExternalAccessController({ state, api, context: currentContext,
   source: () => normalizeServiceBase(state.settings.backendPath, DEFAULT_SETTINGS.backendPath) });
 // Outside Settings, a mailbox being added still reports when it needs the user.
 const mailboxWatch = watchMailboxJob({ api, notify, language: () => state.settings.language, start: false });
@@ -248,11 +251,11 @@ const fullMailImport = createFullMailImportController({ state, api, context: cur
     const results = await Promise.allSettled([refreshDeals({ render: false, force: true }), assetController.afterWrite()]);
     if (results.some(item => item.status === 'rejected') || results[1].value === false || state.status.backend === 'fail') throw new Error('refreshFailed');
   } });
-const settingsSave = createSettingsSaveController({ state, runtimeSettings,
+const settingsSave = createSettingsSaveController({ state, runtimeSettings, externalAccess,
   saveCurrency: (currency, backendPath) => assetController.saveCurrency(currency, backendPath),
   saveLanguage: (language, backendPath) => syncAgentLanguage(language, backendPath),
   persist: settings => writeJson(STORAGE.settings, settings),
-  changed: () => { patchSettingsSave(document, currentContext()); runtimeSettings.patch(); } });
+  changed: () => { patchSettingsSave(document, currentContext()); runtimeSettings.patch(); externalAccess.patch(); } });
 const agentInformation = createAgentInformationController({ state, api, context: currentContext,
   changed: patchShellData, navigate, openDeal: deal => openModal('deal-detail', deal),
   onReplySettled: async (item, source) => {
@@ -502,6 +505,7 @@ function renderApp({ animateAgentCharts = false } = {}) {
   disposeInterfaceMotion();
   agentChat.switchService();
   runtimeSettings.activate();
+  externalAccess.activate();
   mailboxSettings.activate();
   updateSettings.activate();
   userProfile.activate();
@@ -517,6 +521,7 @@ function renderApp({ animateAgentCharts = false } = {}) {
   agentInformation.mount();
   plansController.mount();
   runtimeSettings.mount();
+  externalAccess.mount();
   mailboxSettings.mount();
   updateSettings.mount();
   userProfile.mount();
@@ -593,6 +598,7 @@ function renderMain(options = {}) {
     plansController.mount();
     runtimeSettings.mount();
   }
+  externalAccess.mount();
   mailboxSettings.mount();
   updateSettings.mount();
   userProfile.mount();
@@ -1248,6 +1254,7 @@ function setLanguage(language) {
     patchOverviewChart(ctx, shell);
     patchOverviewAssets(ctx, shell);
     runtimeSettings.patch();
+    externalAccess.patch();
     mailboxSettings.mount();
     updateSettings.mount();
     userProfile.mount();
@@ -1370,6 +1377,7 @@ document.addEventListener("click", async (event) => {
     // The save bar's one way back: the runtime draft and the form fields return to what is saved.
     if (state.settingsSaving) return;
     runtimeSettings.discard();
+    externalAccess.discard();
     settingsSave.clearNotice();
     renderMain();
     return;

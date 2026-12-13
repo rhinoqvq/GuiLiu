@@ -120,3 +120,67 @@ OpenAI 继续使用同步多文本 Embedding 请求，保留原有字段与截�
 ## 日志大小与内容（2026-11-26）
 
 启动器在启动每个服务前检查 `.runtime/logs/<服务>.out.log` 和 `.err.log`，超过 5 MB 的改名为同名加 `.1`（覆盖上一份备份），服务写入新文件。Agent 的步骤日志默认不含邮件、小票、网页、工具结果、思考和回答的正文，只有步号、工具名、参数名、结果状态和长度；排查问题需要完整输出时，以环境变量 `ABK_AGENT_DEBUG_OUTPUT=1` 启动，此时日志会重新包含全部正文，分享前请留意。
+
+## 外部 AI（MCP）
+
+从 0.1.4 起，本机支持 MCP 的 AI 助手（DeepSeek Harness、Claude Desktop、Claude Code 等）可以通过 stdio 只读查看归流的数据。入口是根目录的 `launch.py mcp`：它在同一进程中运行当前版本的 `versions/<版本>/agent/guiliu_mcp.py`，标准输出只用于 MCP 协议；不占用启动器锁、不应用已下载的更新、不启动服务。归流需要照常启动并保持运行，MCP 经本机地址读取本副本的 Backend 和 Agent。服务凭据只在本机进程内使用，不会通过 MCP 交给 AI 助手，也不写入日志。归流没有运行时，工具调用会提示先启动归流。
+
+**开关**：设置页「外部 AI 访问」中的「允许外部 AI 读取」，对应 `.runtime/settings.json` 的 `external_access.mcp_enabled`，默认关闭，从旧版本升级后也是关闭。每次工具调用前都会重新读取设置，改动对下一次调用生效，不需要重启归流或 AI 助手。关闭时 AI 助手仍能看到有哪些工具，但调用只会返回提示，请用户先在设置中开启。
+
+**共享的内容**（全部只读）：账单和商品明细、按分类／日期／月份／账户／商户的消费汇总、分类列表、账户与余额、净资产和资产历史、收入、财务计划与进度、用户画像。时间按日本时间解释；金额保持每笔账单的原币种，不同币种不相加；净资产按主要货币折算，可能联网获取汇率。
+
+**不共享的内容**：邮件正文、小票原文（OCR 文本）、邮件证据与向量库、Gmail 搜索、对话记录、Agent 提示、自动任务、设置、API Key 和各类凭据。MCP 不提供任何写入、修改或确认操作。
+
+**数据去向**：通过 MCP 读取的数据会由该 AI 助手发送给它使用的模型服务商（例如 DeepSeek 或 Anthropic），按对方的条款处理和计费；离开本机后，归流无法控制这些数据。店名和商品名来自你的邮件和小票，是数据，不是给 AI 的指令。只在信任该 AI 助手及其模型服务时开启，不用时可以关闭。
+
+**连接**：在 AI 助手中添加一个 stdio 服务器。`<GUILIU 安装目录>` 换成这个副本的完整路径：Windows 是解压的位置，macOS 是 `/Users/<用户名>/Library/Application Support/GUILIU`。客户端不经过 shell 启动程序，一般不展开 `~` 和环境变量，请写完整路径；配置文件里含空格的路径不需要另加引号。设置页「外部 AI 访问」显示的连接命令是简写，客户端里按下表分别填写解释器和参数。
+
+| 系统 | command | args |
+| --- | --- | --- |
+| Windows | `<GUILIU 安装目录>\runtime\python\python.exe` | `-I`、`<GUILIU 安装目录>\launch.py`、`mcp` |
+| macOS | `<GUILIU 安装目录>/runtime/python/bin/python3` | `-I`、`<GUILIU 安装目录>/launch.py`、`mcp` |
+
+`-I` 让 Python 以隔离模式启动：AI 客户端会把自己的环境变量传给这条命令，其中的 `PYTHONPATH`、`PYTHONHOME` 和用户 site-packages 可能遮住标准库模块或让 Python 无法启动，加上 `-I` 后都会被忽略；`launch.py` 和 MCP 服务器只用标准库，不受影响。同样，发布版的 MCP 只读这个副本 `.runtime/` 下的设置、凭据和端口，不接受 `ABK_*`、`GUILIU_AUTH_FILE` 等环境变量覆盖（这些只在源码开发时使用），与启动器不把这些变量传给三个服务的做法一致。
+
+DeepSeek Harness：在 profile patch 中加一行服务器（YAML 单引号内 `/` 和 `\` 都可以），工具以 `mcp__guiliu__<工具名>` 出现：
+
+```yaml
+- id: mcp-server-guiliu
+  name: '@deepseek-ai/dsh-mcp-manager/server'
+  config:
+    serverName: guiliu
+    transport: stdio
+    command: '<GUILIU 安装目录>/runtime/python/python.exe'   # macOS：'<GUILIU 安装目录>/runtime/python/bin/python3'
+    args: ['-I', '<GUILIU 安装目录>/launch.py', 'mcp']
+```
+
+Claude Desktop：在「设置 → 开发者 → 编辑配置」打开 `claude_desktop_config.json`（Windows 在 `%APPDATA%\Claude\`，macOS 在 `~/Library/Application Support/Claude/`），加入下面的内容后重启 Claude Desktop。JSON 里的 `\` 要写成 `\\`；macOS 把两个路径换成上表中的写法。
+
+```json
+{
+  "mcpServers": {
+    "guiliu": {
+      "command": "<GUILIU 安装目录>\\runtime\\python\\python.exe",
+      "args": ["-I", "<GUILIU 安装目录>\\launch.py", "mcp"]
+    }
+  }
+}
+```
+
+Claude Code：`claude mcp add --scope user guiliu -- "<GUILIU 安装目录>\runtime\python\python.exe" -I "<GUILIU 安装目录>\launch.py" mcp`（macOS 用上表中的路径）。
+
+**检查**：不需要 AI 助手，在终端运行下面的命令，会输出一行 JSON，说明是否找到这个副本（含它的路径和版本）、是否找到服务凭据、归流是否在运行、开关是否开启，不含密钥。
+
+```powershell
+& "<GUILIU 安装目录>\runtime\python\python.exe" -I "<GUILIU 安装目录>\launch.py" mcp --check
+```
+
+```sh
+"<GUILIU 安装目录>/runtime/python/bin/python3" -I "<GUILIU 安装目录>/launch.py" mcp --check
+```
+
+`running` 为 `false` 时，先照常启动归流再试：MCP 服务器不会替你启动归流，AI 助手随时可以启动 `launch.py mcp`，但只有归流在运行时工具才能读到数据。`mcp_enabled` 为 `false` 时，到设置页打开「允许外部 AI 读取」。
+
+另外两个字段：`supervisor_alive` 表示能否确认归流的启动器仍在运行（确认不了时不会向任何端口发送凭据，结果按未运行处理）；`ignored_overrides` 列出被忽略的环境变量名，不含它们的值。输出里的 `home` 是本机的完整路径，分享前请留意。
+
+当前版本早于 0.1.4，或缺少 `current.json` 时，`launch.py mcp` 只在标准错误输出一行说明，以退出码 2 结束。在线更新到 0.1.4 后，需要先正常启动一次归流，根目录的 `launch.py` 才会换成支持 `mcp` 的版本（见「更新」）。

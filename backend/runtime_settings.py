@@ -54,6 +54,8 @@ DEFAULTS = {
     "adr": {"enabled": True, "interval_seconds": 7200, "new_mail_enabled": True,
             "output_tokens": 4096, "max_react_steps": 8, "backfill_per_run": 50},
     "automation": {"enabled": True},
+    # Off until the user opts in: the MCP server shares ledger data with an external AI assistant.
+    "external_access": {"mcp_enabled": False},
 }
 ENV_OVERRIDES = {
     "ABK_DB_FILE": "storage.backend_db", "ABK_AGENT_BASE_URL": "services.agent_url",
@@ -66,7 +68,7 @@ ENV_OVERRIDES = {
     "ABK_LOOP_ENABLED": "loop.enabled", "ABK_LOOP_INTERVAL_SECONDS": "loop.interval_seconds",
 }
 # HTTP clients may tune behavior, but cannot redirect services or select database files.
-EDITABLE_GROUPS = {"ui", "models", "agent", "loop", "adr", "automation"}
+EDITABLE_GROUPS = {"ui", "models", "agent", "loop", "adr", "automation", "external_access"}
 
 
 @lru_cache(maxsize=1)
@@ -181,7 +183,8 @@ def settings_document():
     return {
         "settings": read_saved_settings(),
         "apply_mode": "restart_required",
-        "immediate_fields": ["ui.language"],
+        # The MCP server rereads the file before every tool call, so its switch needs no restart.
+        "immediate_fields": ["ui.language", "external_access.mcp_enabled"],
         "restart_services": ["backend", "agent", "loop"],
         "backend_environment_overrides": {key: name for key, name in ENV_OVERRIDES.items() if key in os.environ},
     }
@@ -189,7 +192,7 @@ def settings_document():
 
 def update_settings(patch):
     if not isinstance(patch, dict) or not patch or set(patch) - EDITABLE_GROUPS:
-        raise ValueError("Only ui, models, agent, loop, adr and automation groups can be updated")
+        raise ValueError("Only ui, models, agent, loop, adr, automation and external_access groups can be updated")
     path = settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     # Other processes only read. Serialize writers and replace the complete file atomically.
@@ -208,7 +211,8 @@ def update_settings(patch):
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)
         document = settings_document()
-        if set(patch) == {"ui"}:
+        # MCP rereads the switch on every call, so neither group needs a restart.
+        if patch and set(patch) <= {"ui", "external_access"}:
             document["apply_mode"] = "immediate"
             document["restart_services"] = []
         return document

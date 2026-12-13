@@ -1,20 +1,21 @@
 import { runtimeDirty } from './runtime-settings-model.js';
+import { externalAccessDirty } from './external-access-model.js';
 import { escapeHtml } from './utils.js';
 import { t } from './i18n.js';
 
-export function createSettingsSaveController({ state, runtimeSettings, saveCurrency, saveLanguage, persist, changed = () => {} }) {
+export function createSettingsSaveController({ state, runtimeSettings, externalAccess, saveCurrency, saveLanguage, persist, changed = () => {} }) {
   const notice = (key, tone = 'error', detail = '') => {
     state.settingsSaveNotice = { key, tone, detail };
     changed();
   };
   async function save(next) {
     if (state.settingsSaving) return false;
-    const current = state.settings, runtime = runtimeSettings.activate();
-    if (runtime.loading || runtime.saving) { notice('settingsSaveBusy'); return false; }
+    const current = state.settings, runtime = runtimeSettings.activate(), external = externalAccess?.activate();
+    if (runtime.loading || runtime.saving || external?.loading || external?.saving) { notice('settingsSaveBusy'); return false; }
     const backendChanged = next.backendPath !== current.backendPath;
-    const dirty = runtimeDirty(runtime);
+    const dirty = runtimeDirty(runtime), externalDirty = externalAccessDirty(external);
     // Runtime drafts belong to the backend that supplied them, never the new address.
-    if (backendChanged && (dirty || next.contextCurrency !== current.contextCurrency)) {
+    if (backendChanged && (dirty || externalDirty || next.contextCurrency !== current.contextCurrency)) {
       notice('settingsSaveBackendConflict'); return false;
     }
     state.settingsSaving = true;
@@ -26,6 +27,11 @@ export function createSettingsSaveController({ state, runtimeSettings, saveCurre
         notice('settingsSaveRuntimeFailed');
         return false;
       }
+      // Its own PATCH, after the runtime one: a retry then repeats only what is still unsaved.
+      if (externalDirty && !await externalAccess.save()) {
+        notice('settingsSaveExternalFailed');
+        return false;
+      }
       if (saveLanguage) await saveLanguage(next.language, next.backendPath);
       stage = 'currency';
       if (next.contextCurrency !== current.contextCurrency) {
@@ -35,8 +41,10 @@ export function createSettingsSaveController({ state, runtimeSettings, saveCurre
       const settings = { ...state.settings, ...next };
       if (!persist(settings)) { notice('settingsSaveLocalFailed'); return false; }
       state.settings = settings;
-      notice(backendChanged ? 'settingsSaveConnectionChanged' : !runtime.document ? 'settingsSaveBrowserOnly'
-        : dirty ? 'settingsSaveRestart' : 'settingsSaveComplete', backendChanged || !runtime.document ? 'warning' : 'success');
+      // Unread runtime settings hold no edits, so the save is browser-only only if the external access switch was not saved either.
+      const browserOnly = !runtime.document && !externalDirty;
+      notice(backendChanged ? 'settingsSaveConnectionChanged' : browserOnly ? 'settingsSaveBrowserOnly'
+        : dirty ? 'settingsSaveRestart' : 'settingsSaveComplete', backendChanged || browserOnly ? 'warning' : 'success');
       return true;
     } catch (error) {
       notice(stage === 'currency' ? 'settingsSaveCurrencyFailed' : stage === 'runtime'
@@ -57,7 +65,7 @@ export function settingsSaveView(ctx) {
   const { settingsSaving, settingsSaveNotice: result } = ctx.state;
   const message = result ? t(ctx.language, result.key) + (result.detail ? ' ' + result.detail : '') : '';
   return '<footer class="settings-save" data-settings-save-footer><p class="settings-draft-status" data-settings-dirty role="status" aria-live="polite">' +
-    escapeHtml(t(ctx.language, ctx.state.runtimeSettings && runtimeDirty(ctx.state.runtimeSettings) ? 'settingsPending' : 'settingsClean')) + '</p><p class="settings-save-feedback' +
+    escapeHtml(t(ctx.language, ctx.state.runtimeSettings && runtimeDirty(ctx.state.runtimeSettings) || externalAccessDirty(ctx.state.externalAccess) ? 'settingsPending' : 'settingsClean')) + '</p><p class="settings-save-feedback' +
     (result?.tone === 'error' ? ' is-error' : '') + '" role="status" aria-live="polite"' + (message ? '' : ' hidden') + '>' +
     escapeHtml(message) + '</p><button class="button" type="button" data-settings-discard disabled>' + escapeHtml(t(ctx.language, 'discardChanges')) +
     '</button><button class="button primary" type="submit" data-settings-save' + (settingsSaving ? ' disabled' : '') + '>' +
@@ -67,7 +75,7 @@ export function settingsSaveView(ctx) {
 const lockedControls = new WeakMap();
 const savedFields = ['backendPath', 'agentPath', 'autoSyncMs', 'contextCurrency', 'developerMode'];
 export function settingsFormDirty(form, state) {
-  return Boolean(state.runtimeSettings && runtimeDirty(state.runtimeSettings)) || savedFields.some(name => {
+  return Boolean(state.runtimeSettings && runtimeDirty(state.runtimeSettings)) || externalAccessDirty(state.externalAccess) || savedFields.some(name => {
     const control = form.querySelector('[name="' + name + '"]');
     if (!control) return false;
     return name === 'developerMode' ? control.checked !== Boolean(state.settings[name])

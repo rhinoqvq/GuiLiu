@@ -3,7 +3,9 @@
 It sits at the release root and rarely changes. Each version's program files live in versions/<version>/; the shared
 runtime in runtime/ and every piece of user data in .runtime/ stay where they are, so switching versions never touches
 data. Before a switch the data is backed up; a new version that does not start is replaced by the previous one again
-and the backup restored. Standard library only, so it runs on the bundled interpreter of any version."""
+and the backup restored. Standard library only, so it runs on the bundled interpreter of any version.
+
+`launch.py mcp` serves the current version's read-only MCP server on stdin/stdout for an AI assistant on this computer."""
 import hashlib
 import json
 import os
@@ -252,15 +254,43 @@ def serve(args, held=None):
         held.close()
 
 
+def mcp(args):
+    """Run versions/<current>/agent/guiliu_mcp.py for an AI assistant that starts this command whenever it likes.
+    The assistant reads stdout as the protocol, so nothing here prints or logs, and it neither takes the lock, applies
+    an update nor starts services. It runs in this process: on Windows a child would outlive a killed launcher."""
+    pointer = read_json(POINTER)
+    version = str(pointer.get('version') or '') if isinstance(pointer, dict) else ''
+    try:
+        folder = (HOME / 'versions' / version).resolve()
+    except (OSError, ValueError):   # e.g. a NUL character in a damaged pointer
+        folder = None
+    if not version or folder is None or folder.parent != (HOME / 'versions').resolve():
+        print('GUILIU MCP: current.json is missing or unreadable. Extract the full GUILIU package again.',
+              file=sys.stderr, flush=True)
+        return 2
+    script = folder / 'agent' / 'guiliu_mcp.py'
+    if not script.is_file():
+        print(f'GUILIU MCP: version {version!r} has no MCP server (added in 0.1.4). Update GUILIU and start it once.',
+              file=sys.stderr, flush=True)
+        return 2
+    import runpy
+    sys.argv = [str(script), '--home', str(HOME), *args]
+    sys.dont_write_bytecode = True   # like -B in the start scripts: the version folder stays as packaged
+    runpy.run_path(str(script), run_name='__main__')   # its sys.exit() code becomes this process's exit code
+    return 0
+
+
 def main():
     command, args = (sys.argv[1] if len(sys.argv) > 1 else 'serve'), sys.argv[2:]
+    if command == 'mcp':   # before the check below, whose message and exit code are meant for a person
+        sys.exit(mcp(args))
     if not POINTER.is_file():
         raise SystemExit('current.json is missing. Extract the full GUILIU package again.')
     if command == 'serve':
         sys.exit(serve(args))
     if command in {'stop', 'verify'}:
         sys.exit(run(read_json(POINTER)['version'], [command, *args]).wait())
-    raise SystemExit('Usage: launch.py serve|stop|verify [run.py options]')
+    raise SystemExit('Usage: launch.py serve|stop|verify [run.py options], or launch.py mcp [--check]')
 
 
 if __name__ == '__main__':

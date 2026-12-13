@@ -10,6 +10,7 @@ import { plansView } from './plans-view.js';
 import { overviewChartView, overviewHeatmapView, overviewCategoryDriversView } from './overview-chart.js';
 import { overviewAssetsView } from './overview-assets.js';
 import { runtimeSettingsView } from './runtime-settings-view.js';
+import { externalAccessView } from './external-access-view.js';
 import { mailboxSettingsView, mailboxAlertView } from './mailbox-settings.js';
 import { updateSettingsView, updateEntryView } from './update-settings.js';
 import { sidebarProfileContent, userProfileSettings } from './user-profile.js';
@@ -795,7 +796,7 @@ function settingsView(ctx) {
     // Ordered by how likely a change is: report scope, mailboxes, appearance, then updates and internals.
     // The profile card first: the sidebar's avatar opens Settings, and it is short.
     '<form class="settings-form" data-settings-form novalidate>' + userProfileSettings(ctx) + scope + mailboxSettingsView(ctx) + appearance +
-    updateSettingsView(ctx) + fullMailImportView(ctx) + runtimeSettingsView(ctx) +
+    updateSettingsView(ctx) + fullMailImportView(ctx) + externalAccessView(ctx) + runtimeSettingsView(ctx) +
     // Service addresses, sync interval and developer mode stay in the form (so saving and dirty checks see them) but start folded.
     '<details class="settings-fold" data-settings-fold' + (ctx.state.settingsFold === true ? ' open' : '') +
     '><summary><span><strong class="settings-fold-title">' + escapeHtml(text(ctx, 'settingsTechnical')) + '</strong></span></summary><div class="settings-fold-body">' +
